@@ -1,0 +1,285 @@
+# ==============================================================================
+# OSCAR Federation Hub — Self-Hosted Zero-Trust Network Access (ZTNA) Stack
+# Pure Docker Compose: Headscale (WireGuard mesh) + Caddy (automatic HTTPS &
+# reverse proxy) + Authentik (central OIDC, Passkeys & forward-auth).
+# Zero Kubernetes, zero Envoy, zero Redis, zero Docker socket mounts, and
+# zero privileged containers.
+# ==============================================================================
+name: oscar-hub
+
+services:
+  headscale:
+    image: docker.io/headscale/headscale:${HEADSCALE_VERSION:-v0.29.8}
+    command: ["serve"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${HEADSCALE_STUN_BIND:-0.0.0.0}:3478:3478/udp"
+    volumes:
+      - "${HUB_STATE_DIR:-./state}/headscale/config:/etc/headscale:ro"
+      - headscale_data:/var/lib/headscale
+    tmpfs:
+      - /var/run/headscale:rw,noexec,nosuid,nodev,size=16m
+    healthcheck:
+      test: ["CMD", "headscale", "health"]
+      start_period: 15s
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hub_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  hub-tailscale:
+    image: docker.io/tailscale/tailscale:${TAILSCALE_VERSION:-v1.104.7}
+    user: "10002:10002"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      headscale:
+        condition: service_healthy
+      caddy:
+        condition: service_healthy
+    environment:
+      HUB_HEADSCALE_URL: "${HUB_HEADSCALE_URL:-https://vpn.${HUB_DOMAIN:-vpn.local}}"
+      HUB_GATEWAY_HOSTNAME: "oscar-hub-gateway"
+    volumes:
+      - "${HUB_STATE_DIR:-./state}/tailscale-state:/var/lib/tailscale"
+      - "${HUB_STATE_DIR:-./state}/secrets/hub-tailscale-auth-key.txt:/run/secrets/hub_tailscale_auth_key:ro"
+    tmpfs:
+      - /tmp/tunnel:rw,noexec,nosuid,nodev,size=32m,mode=0700,uid=10002,gid=10002
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /var/lib/tailscale/node
+        HAD_STATE=0
+        [ -s /var/lib/tailscale/node/tailscaled.state ] && HAD_STATE=1
+        for _ in $$(seq 1 30); do
+          if wget -qO- "$$HUB_HEADSCALE_URL/health" >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
+        tailscaled \
+          --tun=userspace-networking \
+          --statedir=/var/lib/tailscale/node \
+          --socket=/tmp/tunnel/tailscaled.sock \
+          --socks5-server=0.0.0.0:1055 \
+          --no-logs-no-support &
+        TS_PID=$$!
+        for _ in $$(seq 1 30); do
+          [ -S /tmp/tunnel/tailscaled.sock ] && break
+          sleep 0.5
+        done
+        NEEDS_LOGIN=0
+        if [ "$$HAD_STATE" -eq 0 ] || tailscale --socket=/tmp/tunnel/tailscaled.sock status --json 2>/dev/null | grep -Eq '"BackendState"[[:space:]]*:[[:space:]]*"NeedsLogin"'; then
+          NEEDS_LOGIN=1
+        fi
+        if [ "$$NEEDS_LOGIN" -eq 1 ] && [ -s /run/secrets/hub_tailscale_auth_key ]; then
+          AUTH_KEY=$$(tr -d '\r\n ' </run/secrets/hub_tailscale_auth_key)
+          tailscale --socket=/tmp/tunnel/tailscaled.sock up \
+            --login-server="$$HUB_HEADSCALE_URL" \
+            --hostname="$$HUB_GATEWAY_HOSTNAME" \
+            --accept-dns=false \
+            --auth-key="$$AUTH_KEY"
+        elif [ "$$HAD_STATE" -eq 1 ]; then
+          tailscale --socket=/tmp/tunnel/tailscaled.sock up \
+            --login-server="$$HUB_HEADSCALE_URL" \
+            --hostname="$$HUB_GATEWAY_HOSTNAME" \
+            --accept-dns=false || true
+        else
+          echo "Waiting for hub-tailscale auth key or existing state..." >&2
+        fi
+        wait "$$TS_PID"
+    healthcheck:
+      test: ["CMD-SHELL", "tailscale --socket=/tmp/tunnel/tailscaled.sock status --json 2>/dev/null | grep -Eq '\"BackendState\"[[:space:]]*:[[:space:]]*\"Running\"'"]
+      start_period: 25s
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hub_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  authentik-postgres:
+    image: docker.io/library/postgres:${POSTGRES_VERSION:-16-alpine}
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?AUTHENTIK_POSTGRES_PASSWORD required}
+      POSTGRES_USER: ${AUTHENTIK_POSTGRES_USER:-authentik}
+      POSTGRES_DB: ${AUTHENTIK_POSTGRES_DB:-authentik}
+    volumes:
+      - authentik_database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d $${POSTGRES_DB} -U $${POSTGRES_USER}"]
+      start_period: 20s
+      interval: 15s
+      retries: 5
+      timeout: 5s
+    networks:
+      - hub_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.8.7}
+    command: server
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: authentik-postgres
+      AUTHENTIK_POSTGRESQL__USER: ${AUTHENTIK_POSTGRES_USER:-authentik}
+      AUTHENTIK_POSTGRESQL__NAME: ${AUTHENTIK_POSTGRES_DB:-authentik}
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?AUTHENTIK_POSTGRES_PASSWORD required}
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?AUTHENTIK_SECRET_KEY required}
+      AUTHENTIK_BOOTSTRAP_PASSWORD: ${AUTHENTIK_BOOTSTRAP_PASSWORD:-}
+      AUTHENTIK_BOOTSTRAP_EMAIL: ${AUTHENTIK_BOOTSTRAP_EMAIL:-admin@example.org}
+      AUTHENTIK_BOOTSTRAP_TOKEN: ${AUTHENTIK_BOOTSTRAP_TOKEN:-}
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+      AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+    volumes:
+      - authentik_media:/media
+      - authentik_templates:/templates
+      - "${HUB_STATE_DIR:-./state}/rendered/oscar-federation.yaml:/blueprints/custom/oscar-federation.yaml:ro"
+    depends_on:
+      authentik-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "ak", "healthcheck"]
+      start_period: 120s
+      interval: 20s
+      retries: 10
+      timeout: 10s
+    networks:
+      - hub_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.8.7}
+    command: worker
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: authentik-postgres
+      AUTHENTIK_POSTGRESQL__USER: ${AUTHENTIK_POSTGRES_USER:-authentik}
+      AUTHENTIK_POSTGRESQL__NAME: ${AUTHENTIK_POSTGRES_DB:-authentik}
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?AUTHENTIK_POSTGRES_PASSWORD required}
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?AUTHENTIK_SECRET_KEY required}
+      AUTHENTIK_BOOTSTRAP_PASSWORD: ${AUTHENTIK_BOOTSTRAP_PASSWORD:-}
+      AUTHENTIK_BOOTSTRAP_EMAIL: ${AUTHENTIK_BOOTSTRAP_EMAIL:-admin@example.org}
+      AUTHENTIK_BOOTSTRAP_TOKEN: ${AUTHENTIK_BOOTSTRAP_TOKEN:-}
+      AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+      AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+    volumes:
+      - authentik_media:/media
+      - authentik_certs:/certs
+      - authentik_templates:/templates
+      - "${HUB_STATE_DIR:-./state}/rendered/oscar-federation.yaml:/blueprints/custom/oscar-federation.yaml:ro"
+    depends_on:
+      authentik-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "ak", "healthcheck"]
+      start_period: 120s
+      interval: 20s
+      retries: 10
+      timeout: 10s
+    networks:
+      - hub_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: docker.io/library/caddy:${CADDY_VERSION:-2.11.9-alpine}
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      headscale:
+        condition: service_healthy
+      authentik-server:
+        condition: service_healthy
+    ports:
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:80:80"
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443"
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443/udp"
+    environment:
+      OSCAR_TUNNEL_SHARED_SECRET: "${OSCAR_TUNNEL_SHARED_SECRET:-}"
+    volumes:
+      - "${HUB_STATE_DIR:-./state}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "${HUB_STATE_DIR:-./state}/caddy/sites:/etc/caddy/sites:ro"
+      - "${HUB_STATE_DIR:-./state}/portal:/srv/portal:ro"
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ["CMD", "caddy", "version"]
+      start_period: 10s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      hub_internal:
+        aliases:
+          - "vpn.${HUB_DOMAIN:-vpn.local}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  headscale_data:
+  authentik_database:
+  authentik_media:
+  authentik_certs:
+  authentik_templates:
+  caddy_data:
+  caddy_config:
+
+networks:
+  hub_internal:
+    driver: bridge

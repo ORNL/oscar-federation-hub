@@ -1,6 +1,6 @@
 version: 1
 metadata:
-  name: OSCAR Federation Hub — Groups, Scopes & OIDC Application
+  name: OSCAR Federation Hub — Groups, Forward-Auth ZTNA, OIDC & Passkeys
   labels:
     blueprints.goauthentik.io/instantiate: "true"
 entries:
@@ -12,7 +12,7 @@ entries:
     attrs:
       is_superuser: false
       attributes:
-        description: "Full Administrator control across Octelium tunnel services and federated OSCAR nodes."
+        description: "Full Administrator control across federated OSCAR sites and Training Sandboxes."
 
   - model: authentik_core.group
     id: group-oscar-operators
@@ -21,7 +21,7 @@ entries:
     attrs:
       is_superuser: false
       attributes:
-        description: "Live lane monitoring, alarm acknowledgment, adjudication, and report generation."
+        description: "Live lane monitoring, alarm adjudication, secondary spectroscopy, and report generation."
 
   - model: authentik_core.group
     id: group-oscar-viewers
@@ -46,7 +46,7 @@ entries:
             "groups": [group.name for group in request.user.ak_groups.all()],
         }
 
-  # 3. Shared OAuth2 / OIDC Provider pre-wired for Octelium Hub + federated OSCAR nodes
+  # 3. Shared OAuth2 / OIDC Provider for OSCAR nodes using interactive OIDC SSO alongside Passkeys
   - model: authentik_providers_oauth2.oauth2provider
     id: provider-oscar-federation
     identifiers:
@@ -66,23 +66,83 @@ entries:
         - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
         - !KeyOf scope-oscar-groups
       redirect_uris:
-        - matching_mode: strict
-          url: "https://__HUB_DOMAIN__/callback"
-        - matching_mode: strict
-          url: "https://__HUB_DOMAIN__/oauth2/callback"
         - matching_mode: regex
           url: '^https://[a-z0-9-]+\.__HUB_DOMAIN_ESCAPED__/login/oidc/callback$'
 
-  # 4. Authentik Application visible in the user portal
   - model: authentik_core.application
     id: app-oscar-federation
     identifiers:
       slug: oscar-federation-sso
     attrs:
-      name: "OSCAR Federated Sites & Tunnel"
+      name: "OSCAR Federated Sites"
       provider: !KeyOf provider-oscar-federation
-      meta_launch_url: "https://portal.__HUB_DOMAIN__"
+      meta_launch_url: "https://__HUB_DOMAIN__/"
       policy_engine_mode: any
+
+  # 4. Domain-level Forward-Auth Proxy Provider enforcing ZTNA at Caddy across *.__HUB_DOMAIN__
+  - model: authentik_providers_proxy.proxyprovider
+    id: provider-oscar-edge-proxy
+    identifiers:
+      name: oscar-ztna-domain-forward-auth
+    attrs:
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      mode: forward_domain
+      external_host: "https://auth.__HUB_DOMAIN__"
+      cookie_domain: "__HUB_DOMAIN__"
+      intercept_header_auth: false
+      access_token_validity: "hours=24"
+      refresh_token_validity: "days=30"
+
+  - model: authentik_core.application
+    id: app-oscar-ztna-edge
+    identifiers:
+      slug: oscar-ztna-edge
+    attrs:
+      name: "OSCAR Zero-Trust Edge Gateway"
+      provider: !KeyOf provider-oscar-edge-proxy
+      meta_launch_url: "https://__HUB_DOMAIN__/"
+      policy_engine_mode: any
+
+  # Restrict edge forward-auth access strictly to OSCAR RBAC groups (or Authentik superusers)
+  - model: authentik_policies_expression.expressionpolicy
+    id: policy-oscar-require-role-group
+    identifiers:
+      name: oscar-ztna-require-role-group
+    attrs:
+      expression: |
+        return (
+            request.user.is_superuser
+            or ak_is_group_member(request.user, name="oscar-admins")
+            or ak_is_group_member(request.user, name="oscar-operators")
+            or ak_is_group_member(request.user, name="oscar-viewers")
+        )
+
+  - model: authentik_policies.policybinding
+    identifiers:
+      policy: !KeyOf policy-oscar-require-role-group
+      target: !KeyOf app-oscar-ztna-edge
+      order: 0
+    attrs:
+      enabled: true
+      negate: false
+      timeout: 30
+
+  # Attach the Domain Forward-Auth Provider directly to Authentik's Embedded Outpost
+  # (zero Docker socket mount required)
+  - model: authentik_outposts.outpost
+    identifiers:
+      managed: goauthentik.io/outposts/embedded
+    attrs:
+      name: authentik Embedded Outpost
+      type: proxy
+      config:
+        authentik_host: "https://auth.__HUB_DOMAIN__"
+        authentik_host_browser: "https://auth.__HUB_DOMAIN__"
+        log_level: info
+        refresh_interval: "minutes=5"
+      providers:
+        - !KeyOf provider-oscar-edge-proxy
 
   # 5. Single-use SSO Passkey onboarding link flow ("Create recovery link" in Users admin)
   - model: authentik_flows.flow

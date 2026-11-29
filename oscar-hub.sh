@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# OSCAR Federation Hub CLI (Octelium Zero-Trust + Optional Authentik OIDC GUI)
-# Turnkey self-hosted remote access & centralized SSO user management for
-# federated OSCAR deployments.
+# OSCAR Federation Hub CLI
+# Self-hosted Zero-Trust Network Access (ZTNA) stack built with Docker Compose:
+#   - Headscale (WireGuard mesh VPN control plane + embedded DERP relay)
+#   - Caddy (automatic HTTPS via HTTP-01 + reverse proxy + Hub Portal)
+#   - Authentik (central OIDC, WebAuthn Passkeys & domain forward-auth)
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -18,7 +20,13 @@ secrets_dir="$state_dir/secrets"
 tokens_dir="$state_dir/tokens"
 rendered_dir="$state_dir/rendered"
 sites_dir="$state_dir/sites"
+headscale_cfg_dir="$state_dir/headscale/config"
+caddy_dir="$state_dir/caddy"
+caddy_sites_dir="$caddy_dir/sites"
+portal_dir="$state_dir/portal"
+ts_state_dir="$state_dir/tailscale-state"
 config_file="$state_dir/hub.env"
+compose_env_file="$state_dir/compose.env"
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -49,9 +57,14 @@ valid_email() {
     [[ $value =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]
 }
 
-valid_duration() {
+valid_ipv4() {
     local value=$1
-    [[ $value =~ ^[1-9][0-9]*(hours|days|months)$ ]]
+    [[ $value =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+valid_hs_expiration() {
+    local value=$1
+    [[ $value =~ ^[1-9][0-9]*(m|h|d)$ ]]
 }
 
 random_hex() {
@@ -69,53 +82,28 @@ escape_sed_replacement() {
     printf '%s' "$1" | sed -e 's/[\/&\\]/\\&/g'
 }
 
+escape_html() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
 load_versions() {
     [[ -f $versions_file ]] || fail "Missing versions file: $versions_file"
-    OCTELIUM_VERSION=$(read_kv "$versions_file" OCTELIUM_VERSION)
+    HEADSCALE_VERSION=$(read_kv "$versions_file" HEADSCALE_VERSION)
+    TAILSCALE_VERSION=$(read_kv "$versions_file" TAILSCALE_VERSION)
+    CADDY_VERSION=$(read_kv "$versions_file" CADDY_VERSION)
     AUTHENTIK_VERSION=$(read_kv "$versions_file" AUTHENTIK_VERSION)
     POSTGRES_VERSION=$(read_kv "$versions_file" POSTGRES_VERSION)
-    REDIS_VERSION=$(read_kv "$versions_file" REDIS_VERSION)
-    export OCTELIUM_VERSION AUTHENTIK_VERSION POSTGRES_VERSION REDIS_VERSION
+    export HEADSCALE_VERSION TAILSCALE_VERSION CADDY_VERSION AUTHENTIK_VERSION POSTGRES_VERSION
 }
 
 require_initialized() {
-    [[ -f $config_file ]] || fail "Hub is not initialized yet. Run: ./oscar-hub.sh init --domain <hub.example.org> [--with-authentik]"
-}
-
-run_octeliumctl() {
-    local dry_run=$1 hub_domain=$2
-    shift 2
-    if [[ $dry_run == true ]]; then
-        printf '[dry-run] OCTELIUM_DOMAIN=%s octeliumctl %s\n' "$hub_domain" "$*"
-        return 0
-    fi
-    command -v octeliumctl >/dev/null 2>&1 || fail "octeliumctl is not installed on PATH. Install octeliumctl ${OCTELIUM_VERSION} on this Hub host first."
-    OCTELIUM_DOMAIN="$hub_domain" octeliumctl "$@"
-}
-
-detect_authentik_runtime() {
-    local requested=$1 dry_run=$2
-    case $requested in
-        k8s|docker) printf '%s\n' "$requested"; return 0 ;;
-        auto)
-            if [[ $dry_run == true ]]; then
-                printf 'docker\n'
-                return 0
-            fi
-            if command -v kubectl >/dev/null 2>&1 && kubectl get ns octelium >/dev/null 2>&1; then
-                printf 'k8s\n'
-                return 0
-            fi
-            printf 'docker\n'
-            ;;
-        *) fail "Invalid --runtime '$requested' (use auto, k8s, or docker)." ;;
-    esac
+    [[ -f $config_file ]] || fail "Hub is not initialized yet. Run: sudo ./oscar-hub.sh init --domain <hub.example.org>"
 }
 
 ensure_secret_file() {
     local path=$1 bytes=${2:-24}
     if [[ -f $path ]]; then
-        cat -- "$path"
+        tr -d '\r\n' <"$path"
     else
         local val
         val=$(random_hex "$bytes")
@@ -125,141 +113,294 @@ ensure_secret_file() {
     fi
 }
 
-install_sync_systemd_timer() {
-    local hub_script="$repo_root/oscar-hub.sh"
-    [[ $(id -u) -eq 0 ]] && command -v systemctl >/dev/null 2>&1 || return 0
-    cat >/etc/systemd/system/oscar-hub-sync.service <<EOF
-[Unit]
-Description=OSCAR Federation Hub Authentik-to-Octelium User Sync
-After=network-online.target
-
-[Service]
-Type=oneshot
-Environment=HOME=/root
-Environment=OSCAR_HUB_STATE_DIR=$state_dir
-ExecStart=/usr/bin/env bash $hub_script sync-users
-EOF
-    cat >/etc/systemd/system/oscar-hub-sync.timer <<'EOF'
-[Unit]
-Description=Run OSCAR Federation Hub User Sync every 30 seconds
-
-[Timer]
-OnBootSec=20s
-OnUnitActiveSec=30s
-AccuracySec=5s
-
-[Install]
-WantedBy=timers.target
-EOF
-    systemctl daemon-reload
-    systemctl enable --now oscar-hub-sync.timer >/dev/null 2>&1 || true
+run_compose() {
+    docker compose \
+        --project-name oscar-hub \
+        --env-file "$compose_env_file" \
+        --file "$repo_root/compose.yaml" \
+        "$@"
 }
 
-maybe_refresh_certbot_san() {
-    local domain=$1 required_fqdn=$2 dry_run=$3
-    [[ $dry_run != true && $(id -u) -eq 0 ]] || return 0
-    local live_dir="/etc/letsencrypt/live/$domain"
-    [[ -f "$live_dir/fullchain.pem" && -f "$live_dir/privkey.pem" ]] || return 0
-    command -v certbot >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1 || return 0
+write_compose_env() {
+    local hub_domain pg_pass ak_secret ak_bootstrap ak_token tunnel_secret admin_email bind_addr stun_bind
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    pg_pass=$(tr -d '\r\n' <"$secrets_dir/authentik-postgres-password.txt")
+    ak_secret=$(tr -d '\r\n' <"$secrets_dir/authentik-secret-key.txt")
+    ak_bootstrap=$(tr -d '\r\n' <"$secrets_dir/authentik-bootstrap-password.txt")
+    ak_token=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
+    tunnel_secret=$(tr -d '\r\n' <"$secrets_dir/oscar-tunnel-shared-secret.txt")
+    admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
+    bind_addr=$(read_kv "$config_file" CADDY_BIND_ADDRESS)
+    stun_bind=$(read_kv "$config_file" HEADSCALE_STUN_BIND)
 
-    local sans
-    sans=$(openssl x509 -in "$live_dir/fullchain.pem" -noout -ext subjectAltName 2>/dev/null || true)
-    if grep -Fq -- "DNS:*.$domain" <<<"$sans" || grep -Fq -- "DNS:$required_fqdn" <<<"$sans"; then
-        return 0
+    cat >"$compose_env_file" <<EOF
+HUB_STATE_DIR=$state_dir
+HUB_DOMAIN=$hub_domain
+HEADSCALE_VERSION=$HEADSCALE_VERSION
+TAILSCALE_VERSION=$TAILSCALE_VERSION
+CADDY_VERSION=$CADDY_VERSION
+AUTHENTIK_VERSION=$AUTHENTIK_VERSION
+POSTGRES_VERSION=$POSTGRES_VERSION
+HUB_HEADSCALE_URL=https://vpn.$hub_domain
+CADDY_BIND_ADDRESS=${bind_addr:-0.0.0.0}
+HEADSCALE_STUN_BIND=${stun_bind:-0.0.0.0}
+OSCAR_TUNNEL_SHARED_SECRET=$tunnel_secret
+AUTHENTIK_POSTGRES_USER=authentik
+AUTHENTIK_POSTGRES_DB=authentik
+AUTHENTIK_POSTGRES_PASSWORD=$pg_pass
+AUTHENTIK_SECRET_KEY=$ak_secret
+AUTHENTIK_BOOTSTRAP_PASSWORD=$ak_bootstrap
+AUTHENTIK_BOOTSTRAP_EMAIL=$admin_email
+AUTHENTIK_BOOTSTRAP_TOKEN=$ak_token
+EOF
+    chmod 0600 "$compose_env_file"
+}
+
+render_site_caddyfile() {
+    local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true}
+    local hub_domain esc_slug esc_display esc_domain esc_regex_domain secret_header_line=""
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+
+    if [[ $with_trusted_headers == true ]]; then
+        # shellcheck disable=SC2016
+        secret_header_line='					header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
     fi
 
-    info "Expanding Let's Encrypt HTTP-01 certificate ($domain) to include $required_fqdn..."
-    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-    cat >/etc/letsencrypt/renewal-hooks/deploy/octelium-cert-sync.sh <<EOF
-#!/usr/bin/env bash
-if command -v kubectl >/dev/null 2>&1 && kubectl -n octelium get secret cert-cluster >/dev/null 2>&1; then
-    kubectl -n octelium create secret tls cert-cluster \\
-        --cert="$live_dir/fullchain.pem" \\
-        --key="$live_dir/privkey.pem" \\
-        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-fi
-EOF
-    chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/octelium-cert-sync.sh
+    esc_slug=$(escape_sed_replacement "$site_slug")
+    esc_display=$(escape_sed_replacement "$display_name")
+    esc_domain=$(escape_sed_replacement "$hub_domain")
+    esc_regex_domain=$(escape_sed_replacement "$(printf '%s' "$hub_domain" | sed -e 's/\./\\./g')")
 
-    local -a domain_args=()
-    local d
-    while IFS= read -r d; do
-        [[ -n $d ]] && domain_args+=(-d "$d")
-    done < <(
-        printf '%s\n' "$sans" \
-            | tr ',' '\n' \
-            | sed -n 's/.*DNS:\([A-Za-z0-9.*-]*\).*/\1/p' \
-            | awk -v req="$required_fqdn" 'BEGIN { seen[req]=1; print req } !seen[$0]++ { print $0 }'
-    )
+    awk -v shl="$secret_header_line" '{
+        if ($0 == "__TRUSTED_SECRET_HEADER_LINE__") {
+            if (length(shl) > 0) print shl
+        } else {
+            print $0
+        }
+    }' "$repo_root/templates/caddy-site.caddy.tmpl" \
+        | sed \
+            -e "s/__SITE_SLUG__/$esc_slug/g" \
+            -e "s/__SITE_DISPLAY_NAME__/$esc_display/g" \
+            -e "s/__HUB_DOMAIN__/$esc_domain/g" \
+            -e "s/__HUB_DOMAIN_ESCAPED__/$esc_regex_domain/g" >"$caddy_sites_dir/$site_slug.caddy"
+    chmod 0644 "$caddy_sites_dir/$site_slug.caddy"
+}
 
-    certbot certonly --cert-name "$domain" --standalone --http-01-port 18080 \
-        --pre-hook "iptables -t nat -I PREROUTING 1 -p tcp --dport 80 -j REDIRECT --to-ports 18080" \
-        --post-hook "iptables -t nat -D PREROUTING -p tcp --dport 80 -j REDIRECT --to-ports 18080 2>/dev/null || true" \
-        --expand --non-interactive --agree-tos "${domain_args[@]}"
-    /etc/letsencrypt/renewal-hooks/deploy/octelium-cert-sync.sh
+render_all_site_caddyfiles() {
+    local hub_domain admin_email esc_domain esc_email site_file slug display trusted
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
+    esc_domain=$(escape_sed_replacement "$hub_domain")
+    esc_email=$(escape_sed_replacement "$admin_email")
+    sed \
+        -e "s/__HUB_DOMAIN__/$esc_domain/g" \
+        -e "s/__ADMIN_EMAIL__/$esc_email/g" \
+        "$repo_root/templates/Caddyfile.tmpl" >"$caddy_dir/Caddyfile"
+    chmod 0644 "$caddy_dir/Caddyfile"
+    for site_file in "$sites_dir"/*.env; do
+        [[ -f $site_file ]] || continue
+        slug=$(read_kv "$site_file" SITE_SLUG)
+        display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
+        trusted=$(read_kv "$site_file" WITH_TRUSTED_HEADERS)
+        [[ -n $slug ]] || continue
+        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}"
+    done
+}
+
+render_portal_html() {
+    local hub_domain cards_html="" found=false site_file slug display esc_display
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+
+    for site_file in "$sites_dir"/*.env; do
+        [[ -f $site_file ]] || continue
+        found=true
+        slug=$(read_kv "$site_file" SITE_SLUG)
+        display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
+        [[ -n $display ]] || display="OSCAR Site ($slug)"
+        esc_display=$(escape_html "$display")
+        cards_html+=$'        <article class="card">\n'
+        cards_html+="          <h3>${esc_display}</h3>"$'\n'
+        cards_html+="          <div class=\"slug\">${slug}.${hub_domain}</div>"$'\n'
+        cards_html+=$'          <div class="actions">\n'
+        cards_html+="            <a class=\"btn btn-primary\" href=\"https://${slug}.${hub_domain}/\">Open Live Console</a>"$'\n'
+        cards_html+="            <a class=\"btn btn-sandbox\" href=\"https://${slug}-sandbox.${hub_domain}/\">Practice Sandbox</a>"$'\n'
+        cards_html+="            <a class=\"btn btn-secondary\" href=\"https://${slug}.${hub_domain}/video-guides/index.html#34-start-training-sandbox-and-academy\">Sandbox Video #34</a>"$'\n'
+        cards_html+=$'          </div>\n'
+        cards_html+=$'        </article>\n'
+    done
+
+    local cards_block
+    if [[ $found == true ]]; then
+        cards_block=$'      <div class="grid">\n'"${cards_html}"$'      </div>'
+    else
+        cards_block='      <div class="empty">No OSCAR sites registered yet. Run <code>sudo ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal"</code> on the Hub server.</div>'
+    fi
+
+    local esc_domain esc_hs esc_ts esc_caddy esc_ak esc_pg
+    esc_domain=$(escape_sed_replacement "$hub_domain")
+    esc_hs=$(escape_sed_replacement "$HEADSCALE_VERSION")
+    esc_ts=$(escape_sed_replacement "$TAILSCALE_VERSION")
+    esc_caddy=$(escape_sed_replacement "$CADDY_VERSION")
+    esc_ak=$(escape_sed_replacement "$AUTHENTIK_VERSION")
+    esc_pg=$(escape_sed_replacement "$POSTGRES_VERSION")
+
+    awk -v cards="$cards_block" '{
+        if ($0 == "__SITE_CARDS_HTML__") {
+            print cards
+        } else {
+            print $0
+        }
+    }' "$repo_root/templates/hub-portal.html.tmpl" \
+        | sed \
+            -e "s/__HUB_DOMAIN__/$esc_domain/g" \
+            -e "s/__HEADSCALE_VERSION__/$esc_hs/g" \
+            -e "s/__TAILSCALE_VERSION__/$esc_ts/g" \
+            -e "s/__CADDY_VERSION__/$esc_caddy/g" \
+            -e "s/__AUTHENTIK_VERSION__/$esc_ak/g" \
+            -e "s/__POSTGRES_VERSION__/$esc_pg/g" >"$portal_dir/index.html"
+    chmod 0644 "$portal_dir/index.html"
+}
+
+reload_caddy_if_running() {
+    local dry_run=$1
+    if [[ $dry_run == true ]]; then
+        info "[dry-run] Would reload Caddy zero-downtime configuration."
+        return 0
+    fi
+    if run_compose ps --status running --services 2>/dev/null | grep -Fxq caddy; then
+        run_compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+    fi
+}
+
+ensure_headscale_user_id() {
+    local username=$1 users_json uid
+    users_json=$(run_compose exec -T headscale headscale users list -o json)
+    uid=$(python3 - "$users_json" "$username" <<'PY'
+import json, sys
+users = json.loads(sys.argv[1] or "[]") or []
+target = sys.argv[2]
+for u in users:
+    if u.get("name") == target:
+        print(u["id"])
+        break
+PY
+)
+    if [[ -n $uid ]]; then
+        printf '%s\n' "$uid"
+        return 0
+    fi
+    run_compose exec -T headscale headscale users create "$username" -o json \
+        | python3 -c "import json, sys; print(json.load(sys.stdin)['id'])"
+}
+
+delete_headscale_nodes_by_hostname() {
+    local hostname=$1 nodes_json node_id
+    nodes_json=$(run_compose exec -T headscale headscale nodes list -o json 2>/dev/null || printf '[]')
+    while IFS= read -r node_id; do
+        [[ -n $node_id ]] || continue
+        info "Removing Headscale node id=$node_id (hostname=$hostname)..."
+        run_compose exec -T headscale headscale nodes delete -i "$node_id" --force >/dev/null
+    done < <(python3 - "$nodes_json" "$hostname" <<'PY'
+import json, sys
+nodes = json.loads(sys.argv[1] or "[]") or []
+target = sys.argv[2]
+for n in nodes:
+    if n.get("name") == target or n.get("given_name") == target:
+        print(n["id"])
+PY
+)
 }
 
 usage() {
     cat <<'EOF'
 Usage: ./oscar-hub.sh <command> [options]
 
+OSCAR Federation Hub — Self-Hosted Zero-Trust Network Access (Docker Compose)
+Stack: Headscale (WireGuard mesh + embedded DERP) + Caddy (HTTPS) + Authentik (SSO/Passkeys)
+
 Commands:
-  init        Initialize the Hub configuration, secrets, and optional Authentik SSO stack
-              Options:
-                --domain <hub.example.org>      Base Hub domain (required)
-                --with-authentik                Deploy Authentik browser SSO & pre-wired OSCAR groups
-                --runtime <auto|k8s|docker>     Authentik runtime (default: auto — uses K3s on Octelium hosts)
-                --admin-email <admin@org.tld>   Bootstrap email for Authentik akadmin (default: admin@<domain>)
-                --bind-address <ip>             Authentik bind IP in docker mode (default: 127.0.0.1)
-                --dry-run                       Render configs and secrets without invoking K3s/Docker/octeliumctl
+  install-prereqs  Install Docker Engine & Compose v2 on Ubuntu/Debian (run as root)
 
-  add-site    Register a federated OSCAR server and mint its scoped outbound connector token
-              Options:
-                <site-slug>                     DNS-safe site name (e.g. north-gate -> north-gate.<domain>)
-                --display-name "<Label>"        Human-readable site title
-                --connector-user <name>         Octelium WORKLOAD user name (default: oscar-node-<site-slug>)
-                --no-mint-token                 Keep existing connector token when updating a live site in place
-                --with-trusted-headers          Inject X-Oscar-Tunnel-Secret, X-Octelium-User & X-Octelium-Groups
-                --expire-in <duration>          Connector token validity (default: 90days)
-                --dry-run                       Render manifests without invoking octeliumctl
+  init             Initialize secrets, configs, strict WireGuard ACL, and start the Hub
+                   Options:
+                     --domain <hub.example.org>      Base Hub domain (required)
+                     --admin-email <admin@org.tld>   ACME TLS & Authentik bootstrap email (default: admin@<domain>)
+                     --public-ip <ipv4>              Optional public IPv4 hint for embedded DERP relay
+                     --bind-address <ip>             Caddy bind address (default: 0.0.0.0)
+                     --dry-run                       Render configs/secrets without calling Docker
 
-  remove-site Remove a federated OSCAR site service and revoke its workload connector
-              Options:
-                <site-slug>                     Site slug to remove
-                --connector-user <name>         Octelium WORKLOAD user name (default: oscar-node-<site-slug>)
-                --dry-run                       Preview removal commands
+  add-site         Register an OSCAR site, reload Caddy zero-downtime, and mint a scoped enrollment key
+                   Options:
+                     <site-slug>                     DNS-safe slug (e.g. north-gate -> north-gate.<domain>)
+                     --display-name "<Label>"        Human-readable site title
+                     --expire-in <duration>          Enrollment key lifetime (default: 24h; e.g. 12h, 24h, 7d)
+                     --with-trusted-headers          Enable zero-click Authentik header SSO (default: ON)
+                     --no-trusted-headers            Disable tunnel shared-secret header injection (OIDC only)
+                     --no-mint-key                   Update Caddy route in place without minting a new WireGuard key
+                     --dry-run                       Render configs without invoking Docker/Headscale
 
-  sync-users  Reconcile Authentik users & OSCAR role groups (oscar-admins/operators/viewers) into Octelium
-              Options:
-                --dry-run                       Preview user sync without invoking octeliumctl
+  remove-site      Revoke a site's WireGuard node in Headscale and remove its Caddy routes
+                   Options:
+                     <site-slug>                     Site slug to remove
+                     --dry-run                       Preview removal without invoking Docker/Headscale
 
-  add-user    Add a human operator directly via octeliumctl (for lightweight mode without Authentik)
-              Options:
-                <username>                      Lowercase username (e.g. jsmith)
-                --email <user@org.tld>          User email address (required)
-                --group <group>                 oscar-admins | oscar-operators | oscar-viewers (default: oscar-operators)
-                --expire-in <duration>          Browser login token validity (default: 30days)
-                --dry-run                       Render manifest without invoking octeliumctl
+  invite-user      Create/update an Authentik user, assign OSCAR role group, and print a 2-step Passkey + Video #34 email
+                   Options:
+                     <username>                      Lowercase username (e.g. j.rivera)
+                     --email <user@org.tld>          User email address (required)
+                     --group <group>                 oscar-admins | oscar-operators | oscar-viewers (default: oscar-operators)
+                     --name "<Full Name>"            Display name (default: username)
+                     --site <site-slug>              Site slug for the Video Guide #34 direct link (default: first site)
+                     --dry-run                       Preview API action without contacting Authentik
 
-  remove-user Revoke a human user in octeliumctl-only mode
-              Options:
-                <username>                      Username to remove
-                --dry-run                       Preview removal command
-
-  status      Show Hub configuration, registered OSCAR sites, and Authentik health
-  upgrade     Pull pinned container versions from versions.env and rolling-restart Authentik
+  apply-acl        Re-apply state/headscale/config/acl.hujson to Headscale
+  status           Show container health, connected WireGuard sites, URLs, and pinned versions
+  backup           Create an atomic encrypted-ready backup of Authentik DB, Headscale DB, and state/
+                   Options:
+                     --output <dir>                  Output directory (default: <state>/backups)
+  check-updates    Compare pinned versions.env tags against latest upstream GitHub releases
+  upgrade          Back up the Hub, pull pinned versions.env images, rolling-recreate containers, and verify health
+                   Options:
+                     --skip-backup                   Skip automatic pre-upgrade backup
+                     --dry-run                       Preview upgrade without pulling or restarting containers
 EOF
 }
 
+cmd_install_prereqs() {
+    [[ $(id -u) -eq 0 ]] || fail "install-prereqs must be run as root (sudo ./oscar-hub.sh install-prereqs)."
+    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+        info "Docker Engine and Compose v2 are already installed: $(docker --version)"
+        return 0
+    fi
+    info "Installing official Docker Engine + Compose v2..."
+    apt-get update -qq
+    apt-get install -y -qq ca-certificates curl gnupg python3 >/dev/null
+    install -m 0755 -d /etc/apt/keyrings
+    if [[ ! -f /etc/apt/keyrings/docker.asc ]]; then
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+        chmod a+r /etc/apt/keyrings/docker.asc
+    fi
+    local codename arch
+    # shellcheck disable=SC1091
+    codename=$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")
+    arch=$(dpkg --print-architecture)
+    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' \
+        "$arch" "$codename" >/etc/apt/sources.list.d/docker.list
+    apt-get update -qq
+    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin >/dev/null
+    systemctl enable --now docker
+    info "Installed: $(docker --version) / $(docker compose version)"
+}
+
 cmd_init() {
-    local domain="" with_authentik="false" runtime_req="auto" admin_email="" bind_address="127.0.0.1" dry_run="false"
+    local domain="" admin_email="" public_ip="" bind_address="0.0.0.0" dry_run="false"
     while (($# > 0)); do
         case $1 in
             --domain) domain=${2:-}; shift 2 ;;
-            --with-authentik) with_authentik="true"; shift ;;
-            --runtime) runtime_req=${2:-}; shift 2 ;;
             --admin-email) admin_email=${2:-}; shift 2 ;;
+            --public-ip) public_ip=${2:-}; shift 2 ;;
             --bind-address) bind_address=${2:-}; shift 2 ;;
+            --with-authentik) shift ;; # Authentik is always integrated in the Docker Compose ZTNA stack
             --dry-run) dry_run="true"; shift ;;
             -h|--help) usage; exit 0 ;;
             *) fail "Unknown option for init: $1" ;;
@@ -273,194 +414,131 @@ cmd_init() {
     valid_email "$admin_email" || fail "Invalid --admin-email: $admin_email"
     [[ $bind_address =~ ^[0-9A-Fa-f:.]+$ ]] || fail "Invalid --bind-address: $bind_address"
 
-    load_versions
-    local runtime
-    runtime=$(detect_authentik_runtime "$runtime_req" "$dry_run")
+    if [[ -n $public_ip ]]; then
+        valid_ipv4 "$public_ip" || fail "Invalid --public-ip IPv4 address: $public_ip"
+    elif [[ $dry_run != true ]]; then
+        public_ip=$(getent ahostsv4 "vpn.$domain" 2>/dev/null | awk 'NR==1 { print $1 }' || true)
+        if [[ -n $public_ip ]] && ! valid_ipv4 "$public_ip"; then
+            public_ip=""
+        fi
+    fi
 
-    mkdir -p "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir"
-    chmod 0700 "$state_dir" "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir"
+    load_versions
+
+    mkdir -p "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" \
+        "$headscale_cfg_dir" "$caddy_sites_dir" "$portal_dir" "$ts_state_dir"
+    chmod 0700 "$state_dir" "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir"
+    chmod 0755 "$headscale_cfg_dir" "$caddy_dir" "$caddy_sites_dir" "$portal_dir"
+    if [[ $(id -u) -eq 0 ]]; then
+        chown 10002:10002 "$ts_state_dir"
+    fi
 
     local oidc_client_id="oscar-federation-hub"
-    local oidc_client_secret pg_pass ak_secret ak_bootstrap ak_sync_token tunnel_shared_secret
+    local oidc_client_secret
     oidc_client_secret=$(ensure_secret_file "$secrets_dir/oidc-client-secret.txt" 24)
-    pg_pass=$(ensure_secret_file "$secrets_dir/authentik-postgres-password.txt" 24)
-    ak_secret=$(ensure_secret_file "$secrets_dir/authentik-secret-key.txt" 32)
-    ak_bootstrap=$(ensure_secret_file "$secrets_dir/authentik-bootstrap-password.txt" 16)
-    ak_sync_token=$(ensure_secret_file "$secrets_dir/authentik-sync-token.txt" 24)
-    tunnel_shared_secret=$(ensure_secret_file "$secrets_dir/oscar-tunnel-shared-secret.txt" 24)
+    ensure_secret_file "$secrets_dir/authentik-postgres-password.txt" 24 >/dev/null
+    ensure_secret_file "$secrets_dir/authentik-secret-key.txt" 32 >/dev/null
+    ensure_secret_file "$secrets_dir/authentik-bootstrap-password.txt" 16 >/dev/null
+    ensure_secret_file "$secrets_dir/authentik-api-token.txt" 24 >/dev/null
+    ensure_secret_file "$secrets_dir/oscar-tunnel-shared-secret.txt" 24 >/dev/null
+    if [[ ! -f "$secrets_dir/hub-tailscale-auth-key.txt" ]]; then
+        : >"$secrets_dir/hub-tailscale-auth-key.txt"
+        chmod 0600 "$secrets_dir/hub-tailscale-auth-key.txt"
+    fi
     chmod 0600 "$secrets_dir"/*.txt
 
     cat >"$config_file" <<EOF
 HUB_DOMAIN=$domain
-WITH_AUTHENTIK=$with_authentik
-AUTHENTIK_RUNTIME=$runtime
 ADMIN_EMAIL=$admin_email
+PUBLIC_IPV4=$public_ip
 OIDC_CLIENT_ID=$oidc_client_id
-AUTHENTIK_BIND_ADDRESS=$bind_address
+CADDY_BIND_ADDRESS=$bind_address
+HEADSCALE_STUN_BIND=$bind_address
 EOF
     chmod 0600 "$config_file"
 
-    local auth_service_block=""
-    if [[ $with_authentik == true ]]; then
-        local esc_domain esc_secret esc_sync esc_regex_domain
-        esc_domain=$(escape_sed_replacement "$domain")
-        esc_secret=$(escape_sed_replacement "$oidc_client_secret")
-        esc_sync=$(escape_sed_replacement "$ak_sync_token")
-        esc_regex_domain=$(escape_sed_replacement "$(printf '%s' "$domain" | sed -e 's/\./\\./g')")
-
-        sed \
-            -e "s/__HUB_DOMAIN__/$esc_domain/g" \
-            -e "s/__HUB_DOMAIN_ESCAPED__/$esc_regex_domain/g" \
-            -e "s/__OIDC_CLIENT_ID__/$oidc_client_id/g" \
-            -e "s/__OIDC_CLIENT_SECRET__/$esc_secret/g" \
-            -e "s/__AUTHENTIK_SYNC_TOKEN__/$esc_sync/g" \
-            "$repo_root/blueprints/oscar-federation.yaml.tmpl" >"$rendered_dir/oscar-federation.yaml"
-        chmod 0600 "$rendered_dir/oscar-federation.yaml"
-
-        cat >"$state_dir/authentik.env" <<EOF
-POSTGRES_VERSION=$POSTGRES_VERSION
-REDIS_VERSION=$REDIS_VERSION
-AUTHENTIK_VERSION=$AUTHENTIK_VERSION
-AUTHENTIK_POSTGRES_USER=authentik
-AUTHENTIK_POSTGRES_DB=authentik
-AUTHENTIK_POSTGRES_PASSWORD=$pg_pass
-AUTHENTIK_SECRET_KEY=$ak_secret
-AUTHENTIK_BOOTSTRAP_PASSWORD=$ak_bootstrap
-AUTHENTIK_BOOTSTRAP_EMAIL=$admin_email
-AUTHENTIK_BOOTSTRAP_TOKEN=$ak_sync_token
-AUTHENTIK_BIND_ADDRESS=$bind_address
-AUTHENTIK_BLUEPRINT_FILE=$rendered_dir/oscar-federation.yaml
-EOF
-        chmod 0600 "$state_dir/authentik.env"
-
-        sed \
-            -e "s/__POSTGRES_VERSION__/$(escape_sed_replacement "$POSTGRES_VERSION")/g" \
-            -e "s/__REDIS_VERSION__/$(escape_sed_replacement "$REDIS_VERSION")/g" \
-            -e "s/__AUTHENTIK_VERSION__/$(escape_sed_replacement "$AUTHENTIK_VERSION")/g" \
-            -e "s/__POSTGRES_PASSWORD__/$(escape_sed_replacement "$pg_pass")/g" \
-            -e "s/__AUTHENTIK_SECRET_KEY__/$(escape_sed_replacement "$ak_secret")/g" \
-            -e "s/__AUTHENTIK_BOOTSTRAP_PASSWORD__/$(escape_sed_replacement "$ak_bootstrap")/g" \
-            -e "s/__ADMIN_EMAIL__/$(escape_sed_replacement "$admin_email")/g" \
-            -e "s/__AUTHENTIK_SYNC_TOKEN__/$esc_sync/g" \
-            "$repo_root/templates/k8s-authentik.yaml.tmpl" >"$rendered_dir/k8s-authentik.yaml"
-        chmod 0600 "$rendered_dir/k8s-authentik.yaml"
-
-        if [[ $runtime == k8s ]]; then
-            auth_service_block=$(cat <<'EOF'
----
-kind: Service
-metadata:
-  name: auth
-  displayName: Organization SSO (Authentik)
-spec:
-  mode: WEB
-  isPublic: true
-  isAnonymous: true
-  config:
-    tls:
-      insecureSkipVerify: true
-    http:
-      header:
-        host:
-          preserve: true
-    upstream:
-      url: https://authentik-server.oscar-authentik.svc:9443
-EOF
-)
-            if [[ $dry_run == true ]]; then
-                info "[dry-run] Would deploy Authentik $AUTHENTIK_VERSION into K3s namespace oscar-authentik."
-            else
-                info "Deploying Authentik $AUTHENTIK_VERSION into K3s namespace oscar-authentik..."
-                kubectl create namespace oscar-authentik --dry-run=client -o yaml | kubectl apply -f -
-                kubectl -n oscar-authentik create configmap oscar-federation-blueprint \
-                    --from-file=oscar-federation.yaml="$rendered_dir/oscar-federation.yaml" \
-                    --dry-run=client -o yaml | kubectl apply -f -
-                kubectl apply -f "$rendered_dir/k8s-authentik.yaml"
-                kubectl -n oscar-authentik rollout status deploy/authentik-postgres --timeout=180s
-                kubectl -n oscar-authentik rollout status deploy/authentik-redis --timeout=180s
-                kubectl -n oscar-authentik rollout status deploy/authentik-server --timeout=300s
-                kubectl -n oscar-authentik rollout status deploy/authentik-worker --timeout=300s
-            fi
-        else
-            if [[ $dry_run == true ]]; then
-                info "[dry-run] Would start Authentik stack via docker compose --env-file $state_dir/authentik.env -f compose.authentik.yaml up -d"
-            else
-                info "Starting Authentik SSO stack (ghcr.io/goauthentik/server:$AUTHENTIK_VERSION)..."
-                docker compose --project-name oscar-hub-sso \
-                    --env-file "$state_dir/authentik.env" \
-                    --file "$repo_root/compose.authentik.yaml" \
-                    up --detach --wait
-            fi
-        fi
+    local esc_domain esc_email esc_secret esc_regex_domain derp_ip_line=""
+    esc_domain=$(escape_sed_replacement "$domain")
+    esc_email=$(escape_sed_replacement "$admin_email")
+    esc_secret=$(escape_sed_replacement "$oidc_client_secret")
+    esc_regex_domain=$(escape_sed_replacement "$(printf '%s' "$domain" | sed -e 's/\./\\./g')")
+    if [[ -n $public_ip ]]; then
+        derp_ip_line="    ipv4: $public_ip"
     fi
 
-    awk -v block="$auth_service_block" '{
-        if ($0 == "__AUTHENTIK_SERVICE_BLOCK__") {
-            if (length(block) > 0) print block
+    # 1. Render Headscale config & strict Hub-and-Spoke ACL
+    awk -v ip_line="$derp_ip_line" '{
+        if ($0 == "__DERP_PUBLIC_IP_LINE__") {
+            if (length(ip_line) > 0) print ip_line
         } else {
             print $0
         }
-    }' "$repo_root/templates/octelium-base-resources.yaml.tmpl" >"$rendered_dir/octelium-base.yaml"
-    chmod 0600 "$rendered_dir/octelium-base.yaml"
+    }' "$repo_root/templates/headscale-config.yaml.tmpl" \
+        | sed -e "s/__HUB_DOMAIN__/$esc_domain/g" >"$headscale_cfg_dir/config.yaml"
+    chmod 0644 "$headscale_cfg_dir/config.yaml"
 
-    cat >"$rendered_dir/octelium-secrets.yaml" <<EOF
-kind: Secret
-metadata:
-  name: oscar-tunnel-shared-secret
-spec: {}
-data:
-  value: "$tunnel_shared_secret"
-EOF
-    chmod 0600 "$rendered_dir/octelium-secrets.yaml"
+    cp "$repo_root/templates/headscale-acl.hujson.tmpl" "$headscale_cfg_dir/acl.hujson"
+    chmod 0644 "$headscale_cfg_dir/acl.hujson"
 
-    info "Applying base Octelium secrets, policies, and OSCAR RBAC groups..."
-    run_octeliumctl "$dry_run" "$domain" apply --include-secret "$rendered_dir/octelium-secrets.yaml"
-    run_octeliumctl "$dry_run" "$domain" apply "$rendered_dir/octelium-base.yaml"
+    # 2. Render Authentik 2026+ Blueprint (groups, OIDC, domain forward-auth + embedded outpost, Passkeys)
+    sed \
+        -e "s/__HUB_DOMAIN__/$esc_domain/g" \
+        -e "s/__HUB_DOMAIN_ESCAPED__/$esc_regex_domain/g" \
+        -e "s/__OIDC_CLIENT_ID__/$oidc_client_id/g" \
+        -e "s/__OIDC_CLIENT_SECRET__/$esc_secret/g" \
+        "$repo_root/blueprints/oscar-federation.yaml.tmpl" >"$rendered_dir/oscar-federation.yaml"
+    chmod 0644 "$rendered_dir/oscar-federation.yaml"
 
-    if [[ $with_authentik == true ]]; then
-        cat >"$rendered_dir/octelium-idp.yaml" <<EOF
-kind: Secret
-metadata:
-  name: oscar-authentik-client-secret
-spec: {}
-data:
-  value: "$oidc_client_secret"
----
-kind: IdentityProvider
-metadata:
-  name: authentik-sso
-  displayName: Organization SSO (Authentik)
-spec:
-  displayName: Organization SSO (Authentik)
-  oidc:
-    issuerURL: https://auth.$domain/application/o/oscar-federation-sso/
-    clientID: $oidc_client_id
-    clientSecret:
-      fromSecret: oscar-authentik-client-secret
-    scopes:
-      - openid
-      - profile
-      - email
-      - groups
-EOF
-        chmod 0600 "$rendered_dir/octelium-idp.yaml"
+    # 3. Render Caddyfile, registered site routes & Hub Portal HTML
+    write_compose_env
+    render_all_site_caddyfiles
+    render_portal_html
 
-        if [[ $dry_run != true ]]; then
-            maybe_refresh_certbot_san "$domain" "auth.$domain" "$dry_run"
-            info "Waiting for Authentik OIDC discovery endpoint (https://auth.$domain/application/o/oscar-federation-sso/.well-known/openid-configuration)..."
-            for _ in $(seq 1 36); do
-                if curl -fsSL --max-time 5 "https://auth.$domain/application/o/oscar-federation-sso/.well-known/openid-configuration" >/dev/null 2>&1; then
-                    break
-                fi
-                sleep 5
-            done
+    if [[ $dry_run == true ]]; then
+        info "[dry-run] Rendered Headscale, Caddy, Authentik Blueprint, and Docker Compose environment under $state_dir."
+    else
+        command -v docker >/dev/null 2>&1 || fail "Docker is not installed. Run: sudo ./oscar-hub.sh install-prereqs"
+        info "Starting Headscale, Authentik, and Caddy containers..."
+        run_compose up --detach --wait headscale authentik-postgres authentik-server authentik-worker caddy
+
+        info "Initializing Headscale users (oscar-hub, oscar-sites) and strict Hub-and-Spoke ACL..."
+        local hub_uid
+        hub_uid=$(ensure_headscale_user_id oscar-hub)
+        ensure_headscale_user_id oscar-sites >/dev/null
+        run_compose exec -T headscale headscale policy set -f /etc/headscale/acl.hujson
+
+        if [[ ! -s "$ts_state_dir/node/tailscaled.state" ]]; then
+            info "Minting Hub gateway WireGuard enrollment key (tag:oscar-hub-gateway)..."
+            local hub_key
+            hub_key=$(run_compose exec -T headscale headscale preauthkeys create \
+                -u "$hub_uid" --tags tag:oscar-hub-gateway -e 1h -o json \
+                | python3 -c "import json, sys; print(json.load(sys.stdin)['key'])")
+            printf '%s\n' "$hub_key" >"$secrets_dir/hub-tailscale-auth-key.txt"
+            if [[ $(id -u) -eq 0 ]]; then
+                chown 10002:10002 "$secrets_dir/hub-tailscale-auth-key.txt"
+                chmod 0400 "$secrets_dir/hub-tailscale-auth-key.txt"
+            else
+                chmod 0644 "$secrets_dir/hub-tailscale-auth-key.txt"
+            fi
         fi
-        info "Registering Authentik OIDC IdentityProvider in Octelium..."
-        run_octeliumctl "$dry_run" "$domain" apply --include-secret "$rendered_dir/octelium-idp.yaml"
-        if [[ $dry_run != true ]]; then
-            install_sync_systemd_timer
-            cmd_sync_users || true
-        fi
+
+        info "Starting unprivileged Hub WireGuard gateway (hub-tailscale)..."
+        run_compose up --detach --wait hub-tailscale
+
+        # Configure Authentik System Settings base_url so recovery links & admin UI have zero base-URL warnings
+        local ak_tok
+        ak_tok=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
+        python3 - "$domain" "$ak_tok" <<'PY' >/dev/null 2>&1 || true
+import json, sys, urllib.request
+dom, tok = sys.argv[1:3]
+req = urllib.request.Request(
+    f"https://auth.{dom}/api/v3/admin/settings/",
+    data=json.dumps({"base_url": f"https://auth.{dom}"}).encode("utf-8"),
+    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
+    method="PATCH",
+)
+urllib.request.urlopen(req, timeout=10).read()
+PY
     fi
 
     cat <<EOF
@@ -468,48 +546,35 @@ EOF
 ========================================================================
 OSCAR Federation Hub Initialized ($domain)
 ========================================================================
-Mode: $( [[ $with_authentik == true ]] && printf 'Octelium %s + Authentik %s Browser Admin GUI (%s)' "$OCTELIUM_VERSION" "$AUTHENTIK_VERSION" "$runtime" || printf 'Octelium %s Lightweight CLI Mode' "$OCTELIUM_VERSION" )
+Stack            : Headscale $HEADSCALE_VERSION + Tailscale $TAILSCALE_VERSION + Caddy $CADDY_VERSION + Authentik $AUTHENTIK_VERSION
+Hub Portal URL   : https://$domain/
+Authentik Console: https://auth.$domain/if/admin/
+WireGuard Control: https://vpn.$domain
+Bootstrap User   : akadmin
+Bootstrap Secret : $secrets_dir/authentik-bootstrap-password.txt
+Pre-Created Roles: oscar-admins, oscar-operators, oscar-viewers
 
 Next step — register each OSCAR server:
-  ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal" --with-trusted-headers
-EOF
-
-    if [[ $with_authentik == true ]]; then
-        cat <<EOF
-
-Authentik Browser User Console (create/remove users & assign groups here):
-  Admin Console URL : https://auth.$domain/if/admin/
-  Bootstrap User    : akadmin
-  Bootstrap Secret  : stored in $secrets_dir/authentik-bootstrap-password.txt
-  Pre-Created Groups: oscar-admins, oscar-operators, oscar-viewers
+  sudo ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal"
 
 OSCAR Node "Users & Access -> Sign-In & SSO Policy" Settings:
-  Enable OIDC SSO                  : ON
-  Button Provider Name             : Organization SSO
-  OIDC Issuer URL                  : https://auth.$domain/application/o/oscar-federation-sso/
+  Enable Trusted Tunnel Header SSO : ON
+  Verified User Header             : X-Authentik-Username
+  Verified Groups Header           : X-Authentik-Groups
+  Tunnel Shared Secret             : (see $secrets_dir/oscar-tunnel-shared-secret.txt)
+  OIDC Issuer URL (optional)       : https://auth.$domain/application/o/oscar-federation-sso/
   OIDC Client ID                   : $oidc_client_id
   OIDC Client Secret               : (see $secrets_dir/oidc-client-secret.txt)
-  OIDC Scopes                      : openid profile email groups
-  IdP Group -> Administrator       : oscar-admins
-  IdP Group -> Operator            : oscar-operators
-  External SSO User Console URL    : https://auth.$domain/if/admin/
+  External SSO Admin Console URL   : https://auth.$domain/if/admin/
 ========================================================================
 EOF
-    else
-        cat <<EOF
-
-Add a remote human operator in 1 command:
-  ./oscar-hub.sh add-user jsmith --email jsmith@$domain --group oscar-operators
-========================================================================
-EOF
-    fi
 }
 
 cmd_add_site() {
     require_initialized
     load_versions
 
-    local site_slug="" display_name="" connector_user="" no_mint_token="false" with_trusted_headers="false" expire_in="90days" dry_run="false"
+    local site_slug="" display_name="" with_trusted_headers="true" no_mint_key="false" expire_in="24h" dry_run="false"
     if (($# > 0)) && [[ $1 != --* ]]; then
         site_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
         shift
@@ -517,9 +582,9 @@ cmd_add_site() {
     while (($# > 0)); do
         case $1 in
             --display-name) display_name=${2:-}; shift 2 ;;
-            --connector-user) connector_user=${2:-}; shift 2 ;;
-            --no-mint-token) no_mint_token="true"; shift ;;
             --with-trusted-headers) with_trusted_headers="true"; shift ;;
+            --no-trusted-headers) with_trusted_headers="false"; shift ;;
+            --no-mint-key|--no-mint-token|--no-key) no_mint_key="true"; shift ;;
             --expire-in) expire_in=${2:-}; shift 2 ;;
             --dry-run) dry_run="true"; shift ;;
             *) fail "Unknown option for add-site: $1" ;;
@@ -528,158 +593,39 @@ cmd_add_site() {
 
     [[ -n $site_slug ]] || fail "Site slug is required (e.g. ./oscar-hub.sh add-site north-gate)."
     valid_slug "$site_slug" || fail "Invalid site slug '$site_slug' (use lowercase letters, digits, and hyphens)."
-    valid_duration "$expire_in" || fail "Invalid --expire-in '$expire_in' (examples: 30days, 90days, 6months)."
-    if [[ -z $connector_user && $no_mint_token == true && -f "$sites_dir/$site_slug.yaml" ]]; then
-        connector_user=$(awk '/^      user:/ { print $2; exit }' "$sites_dir/$site_slug.yaml")
-    fi
-    [[ -n $connector_user ]] || connector_user="oscar-node-$site_slug"
-    valid_username "$connector_user" || fail "Invalid --connector-user '$connector_user'."
+    valid_hs_expiration "$expire_in" || fail "Invalid --expire-in '$expire_in' (examples: 30m, 24h, 7d)."
     [[ -n $display_name ]] || display_name="OSCAR Site ($site_slug)"
     [[ $display_name != *\"* && $display_name != *$'\n'* ]] || fail "Display name cannot contain quotes or newlines."
 
-    local hub_domain with_authentik trusted_auth_block="" trusted_headers_block="" sandbox_trusted_headers_block=""
+    local hub_domain
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-    with_authentik=$(read_kv "$config_file" WITH_AUTHENTIK)
 
-    if [[ $with_trusted_headers == true ]]; then
-        trusted_auth_block=$(cat <<'EOF'
-      auth:
-        custom:
-          header: X-Oscar-Tunnel-Secret
-          value:
-            fromSecret: oscar-tunnel-shared-secret
+    cat >"$sites_dir/$site_slug.env" <<EOF
+SITE_SLUG=$site_slug
+SITE_DISPLAY_NAME=$display_name
+WITH_TRUSTED_HEADERS=$with_trusted_headers
 EOF
-)
-        trusted_headers_block=$(cat <<'EOF'
-  dynamicConfig:
-    rules:
-      - condition:
-          matchAny: true
-        eval: |
-          {
-            "tls": {
-              "insecureSkipVerify": true
-            },
-            "upstream": {
-              "user": "__CONNECTOR_USER__",
-              "url": "https://gateway:8443"
-            },
-            "http": {
-              "auth": {
-                "custom": {
-                  "header": "X-Oscar-Tunnel-Secret",
-                  "value": {
-                    "fromSecret": "oscar-tunnel-shared-secret"
-                  }
-                }
-              },
-              "cors": {
-                "allowClusterServices": true,
-                "allowCredentials": true,
-                "allowOriginStringMatch": ["*"],
-                "allowMethods": "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
-                "allowHeaders": "Authorization, Content-Type, Accept, Origin, If-None-Match, X-OSCAR-HLS-Viewer",
-                "exposeHeaders": "ETag, Content-Disposition",
-                "maxAge": "1800"
-              },
-              "header": {
-                "authorizationMode": "PASS",
-                "host": { "preserve": true },
-                "addRequestHeaders": [
-                  {
-                    "key": "X-Octelium-User",
-                    "value": has(ctx.user) ? ctx.user.metadata.name : ""
-                  },
-                  {
-                    "key": "X-Octelium-Groups",
-                    "value": (has(ctx.user) && has(ctx.user.spec.groups) && "oscar-admins" in ctx.user.spec.groups ? "oscar-admins," : "") + (has(ctx.user) && has(ctx.user.spec.groups) && "oscar-operators" in ctx.user.spec.groups ? "oscar-operators," : "") + (has(ctx.user) && has(ctx.user.spec.groups) && "oscar-viewers" in ctx.user.spec.groups ? "oscar-viewers" : "")
-                  }
-                ]
-              }
-            }
-          }
-EOF
-)
-        sandbox_trusted_headers_block=$(cat <<'EOF'
-  dynamicConfig:
-    rules:
-      - condition:
-          matchAny: true
-        eval: |
-          {
-            "upstream": {
-              "user": "__CONNECTOR_USER__",
-              "url": "http://127.0.0.1:18444"
-            },
-            "http": {
-              "auth": {
-                "custom": {
-                  "header": "X-Oscar-Tunnel-Secret",
-                  "value": {
-                    "fromSecret": "oscar-tunnel-shared-secret"
-                  }
-                }
-              },
-              "cors": {
-                "allowClusterServices": true,
-                "allowCredentials": true,
-                "allowOriginStringMatch": ["*"],
-                "allowMethods": "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
-                "allowHeaders": "Authorization, Content-Type, Accept, Origin, If-None-Match, X-OSCAR-HLS-Viewer",
-                "exposeHeaders": "ETag, Content-Disposition",
-                "maxAge": "1800"
-              },
-              "header": {
-                "authorizationMode": "PASS",
-                "host": { "preserve": true },
-                "addRequestHeaders": [
-                  {
-                    "key": "X-Octelium-User",
-                    "value": has(ctx.user) ? ctx.user.metadata.name : ""
-                  },
-                  {
-                    "key": "X-Octelium-Groups",
-                    "value": (has(ctx.user) && has(ctx.user.spec.groups) && "oscar-admins" in ctx.user.spec.groups ? "oscar-admins," : "") + (has(ctx.user) && has(ctx.user.spec.groups) && "oscar-operators" in ctx.user.spec.groups ? "oscar-operators," : "") + (has(ctx.user) && has(ctx.user.spec.groups) && "oscar-viewers" in ctx.user.spec.groups ? "oscar-viewers" : "")
-                  }
-                ]
-              }
-            }
-          }
-EOF
-)
-    fi
+    chmod 0600 "$sites_dir/$site_slug.env"
 
-    local esc_slug esc_display esc_conn site_manifest="$sites_dir/$site_slug.yaml" token_file="$tokens_dir/$site_slug.token"
-    esc_slug=$(escape_sed_replacement "$site_slug")
-    esc_display=$(escape_sed_replacement "$display_name")
-    esc_conn=$(escape_sed_replacement "$connector_user")
+    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers"
 
-    awk -v ab="$trusted_auth_block" -v hb="$trusted_headers_block" -v shb="$sandbox_trusted_headers_block" '{
-        if ($0 == "__TRUSTED_AUTH_BLOCK__") {
-            if (length(ab) > 0) print ab
-        } else if ($0 == "__TRUSTED_HEADERS_BLOCK__") {
-            if (length(hb) > 0) print hb
-        } else if ($0 == "__SANDBOX_TRUSTED_HEADERS_BLOCK__") {
-            if (length(shb) > 0) print shb
-        } else {
-            print $0
-        }
-    }' "$repo_root/templates/octelium-site.yaml.tmpl" \
-        | sed -e "s/__SITE_SLUG__/$esc_slug/g" -e "s/__SITE_DISPLAY_NAME__/$esc_display/g" -e "s/__CONNECTOR_USER__/$esc_conn/g" >"$site_manifest"
-    chmod 0600 "$site_manifest"
+    render_portal_html
+    reload_caddy_if_running "$dry_run"
 
-    info "Registering OSCAR site '$site_slug' ($site_slug.$hub_domain + $site_slug-sandbox.$hub_domain -> $connector_user) on Octelium..."
-    run_octeliumctl "$dry_run" "$hub_domain" apply "$site_manifest"
-    maybe_refresh_certbot_san "$hub_domain" "$site_slug.$hub_domain" "$dry_run"
-    maybe_refresh_certbot_san "$hub_domain" "$site_slug-sandbox.$hub_domain" "$dry_run"
-
-    if [[ $no_mint_token != true ]]; then
+    local key_file="$tokens_dir/$site_slug.key"
+    if [[ $no_mint_key != true ]]; then
         if [[ $dry_run == true ]]; then
-            printf 'dry-run-token-%s\n' "$site_slug" >"$token_file"
-            chmod 0600 "$token_file"
+            printf 'dry-run-headscale-preauth-key-%s\n' "$site_slug" >"$key_file"
+            chmod 0600 "$key_file"
         else
-            OCTELIUM_DOMAIN="$hub_domain" octeliumctl create cred --user "$connector_user" --expire-in "$expire_in" >"$token_file"
-            chmod 0600 "$token_file"
+            local sites_uid site_key
+            sites_uid=$(ensure_headscale_user_id oscar-sites)
+            delete_headscale_nodes_by_hostname "oscar-$site_slug"
+            site_key=$(run_compose exec -T headscale headscale preauthkeys create \
+                -u "$sites_uid" --tags tag:oscar-site -e "$expire_in" -o json \
+                | python3 -c "import json, sys; print(json.load(sys.stdin)['key'])")
+            printf '%s\n' "$site_key" >"$key_file"
+            chmod 0600 "$key_file"
         fi
     fi
 
@@ -688,194 +634,80 @@ EOF
 ========================================================================
 Site Registered:          https://$site_slug.$hub_domain
 Practice Sandbox Tunnel:  https://$site_slug-sandbox.$hub_domain
+WireGuard MagicDNS Peer:  oscar-$site_slug.oscar.internal
 ========================================================================
 EOF
-    if [[ $no_mint_token != true ]]; then
+    if [[ $no_mint_key != true ]]; then
         cat <<EOF
-Connector Token File (copy securely to the OSCAR server, mode 0600):
-  $token_file
+Single-Use Enrollment Key File (valid $expire_in, copy securely & delete after setup):
+  $key_file
 
-1) Run on a Linux OSCAR 3.11.0+ server:
-   sudo bash oscar-remote-access.sh configure \\
+1) Run on a Linux OSCAR 4.0+ server:
+   sudo bash oscar.sh remote-access enable \\
      --domain $hub_domain \\
      --service $site_slug \\
-     --token-file /path/to/$site_slug.token
+     --auth-key-file /root/$site_slug.key
+   sudo shred -u /root/$site_slug.key
 
-2) Or run on a Windows 11 OSCAR 3.11.0+ server (Administrator PowerShell):
-   .\\oscar-remote-access.ps1 configure \`
+2) Or run on a Windows 11 OSCAR 4.0+ server (Administrator PowerShell):
+   .\\oscar.bat remote-access enable \`
      -Domain $hub_domain \`
      -Service $site_slug \`
-     -TokenFile C:\\path\\to\\$site_slug.token
+     -AuthKeyFile C:\\Users\\Admin\\$site_slug.key
+   Remove-Item -Force C:\\Users\\Admin\\$site_slug.key
 EOF
     else
-        printf 'Existing workload connector (%s) preserved without rotating token.\n' "$connector_user"
-    fi
-
-    if [[ $with_authentik == true ]]; then
-        cat <<EOF
-
-3) OIDC Callback URL pre-authorized by Blueprint regex:
-   https://$site_slug.$hub_domain/login/oidc/callback
-EOF
+        printf 'Existing WireGuard node preserved without minting a new enrollment key.\n'
     fi
     if [[ $with_trusted_headers == true ]]; then
         cat <<EOF
 
-4) Optional Zero-Click Trusted Tunnel SSO (OSCAR -> Sign-In & SSO Policy):
-   Enable Verified Tunnel Header SSO : ON
-   Verified User Header              : X-Octelium-User
-   Verified Groups Header            : X-Octelium-Groups
-   Tunnel Shared Secret              : (see $secrets_dir/oscar-tunnel-shared-secret.txt)
+3) Zero-Click Authentik Forward-Auth SSO (OSCAR -> Users & Access -> Sign-In & SSO Policy):
+   Enable Trusted Tunnel Header SSO : ON
+   Verified User Header             : X-Authentik-Username
+   Verified Groups Header           : X-Authentik-Groups
+   Tunnel Shared Secret             : (see $secrets_dir/oscar-tunnel-shared-secret.txt)
+   External SSO Admin Console URL   : https://auth.$hub_domain/if/admin/
+========================================================================
 EOF
     fi
-    printf '========================================================================\n'
 }
 
 cmd_remove_site() {
     require_initialized
     load_versions
-    local site_slug="" connector_user="" dry_run="false"
+
+    local site_slug="" dry_run="false"
     if (($# > 0)) && [[ $1 != --* ]]; then
         site_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
         shift
     fi
     while (($# > 0)); do
         case $1 in
-            --connector-user) connector_user=${2:-}; shift 2 ;;
             --dry-run) dry_run="true"; shift ;;
             *) fail "Unknown option for remove-site: $1" ;;
         esac
     done
     [[ -n $site_slug ]] || fail "Site slug is required."
     valid_slug "$site_slug" || fail "Invalid site slug: $site_slug"
-    [[ -n $connector_user ]] || connector_user="oscar-node-$site_slug"
-    valid_username "$connector_user" || fail "Invalid --connector-user: $connector_user"
 
-    local hub_domain
-    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-    info "Removing Octelium Services '$site_slug' / '$site_slug-sandbox' and Workload User '$connector_user'..."
-    run_octeliumctl "$dry_run" "$hub_domain" delete service "$site_slug"
-    run_octeliumctl "$dry_run" "$hub_domain" delete service "$site_slug-sandbox" || true
-    run_octeliumctl "$dry_run" "$hub_domain" delete user "$connector_user"
-    rm -f -- "$sites_dir/$site_slug.yaml" "$tokens_dir/$site_slug.token"
+    if [[ $dry_run == true ]]; then
+        info "[dry-run] Would delete Headscale node oscar-$site_slug and remove Caddy routes."
+    else
+        delete_headscale_nodes_by_hostname "oscar-$site_slug"
+    fi
+
+    rm -f -- "$sites_dir/$site_slug.env" "$caddy_sites_dir/$site_slug.caddy" "$tokens_dir/$site_slug.key"
+    render_portal_html
+    reload_caddy_if_running "$dry_run"
     info "Removed site '$site_slug'."
 }
 
-cmd_sync_users() {
+cmd_invite_user() {
     require_initialized
     load_versions
-    local dry_run="false"
-    while (($# > 0)); do
-        case $1 in
-            --dry-run) dry_run="true"; shift ;;
-            *) fail "Unknown option for sync-users: $1" ;;
-        esac
-    done
 
-    local hub_domain with_authentik sync_token users_json sync_manifest="$rendered_dir/synced-authentik-users.yaml"
-    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-    with_authentik=$(read_kv "$config_file" WITH_AUTHENTIK)
-    [[ $with_authentik == true ]] || fail "sync-users requires --with-authentik mode."
-    sync_token=$(<"$secrets_dir/authentik-sync-token.txt")
-
-    if [[ $dry_run == true ]]; then
-        info "[dry-run] Would query https://auth.$hub_domain/api/v3/core/users/ and reconcile HUMAN users into Octelium."
-        return 0
-    fi
-
-    users_json=$(curl -fsSL --max-time 15 \
-        -H "Authorization: Bearer $sync_token" \
-        "https://auth.$hub_domain/api/v3/core/users/?page_size=500") || fail "Could not query Authentik users API."
-
-    local active_names_file="$rendered_dir/synced-authentik-usernames.txt"
-    python3 - "$users_json" "$sync_manifest" "$active_names_file" <<'PY'
-import json, re, sys
-
-payload = json.loads(sys.argv[1])
-out_path = sys.argv[2]
-names_path = sys.argv[3]
-allowed_groups = {"oscar-admins", "oscar-operators", "oscar-viewers"}
-docs = []
-active_names = []
-
-for u in payload.get("results", []):
-    if u.get("type") not in (None, "internal", "external"):
-        continue
-    if not u.get("is_active", True):
-        continue
-    raw_username = (u.get("username") or "").strip().lower()
-    email = (u.get("email") or "").strip()
-    if raw_username in ("", "akadmin", "root", "octelium") or not email:
-        continue
-    safe_name = re.sub(r"[^a-z0-9._-]", "-", raw_username).strip(".-_")
-    if not safe_name:
-        continue
-    groups = sorted(
-        g.get("name")
-        for g in (u.get("groups_obj") or [])
-        if isinstance(g, dict) and g.get("name") in allowed_groups
-    )
-    if not groups:
-        continue
-    active_names.append(safe_name)
-    group_lines = "\n".join(f"    - {g}" for g in groups)
-    docs.append(
-        f"kind: User\n"
-        f"metadata:\n"
-        f"  name: {safe_name}\n"
-        f"  labels:\n"
-        f"    managed-by: authentik-sync\n"
-        f"spec:\n"
-        f"  type: HUMAN\n"
-        f"  email: {email}\n"
-        f"  isDisabled: false\n"
-        f"  groups:\n"
-        f"{group_lines}\n"
-    )
-
-with open(out_path, "w", encoding="utf-8") as fh:
-    fh.write("---\n".join(docs))
-with open(names_path, "w", encoding="utf-8") as nfh:
-    nfh.write("\n".join(sorted(set(active_names))) + ("\n" if active_names else ""))
-PY
-    chmod 0600 "$sync_manifest" "$active_names_file"
-    if [[ -s $sync_manifest ]]; then
-        run_octeliumctl "false" "$hub_domain" apply "$sync_manifest"
-    fi
-
-    # Prune any Authentik-managed Octelium HUMAN users that were deleted, disabled, or stripped of OSCAR groups
-    local octelium_users_json stale_user
-    if octelium_users_json=$(OCTELIUM_DOMAIN="$hub_domain" octeliumctl get user -o json 2>/dev/null); then
-        while IFS= read -r stale_user; do
-            [[ -n $stale_user ]] || continue
-            info "Revoking deleted/deactivated Authentik user '$stale_user' from Octelium..."
-            run_octeliumctl "false" "$hub_domain" delete user "$stale_user" || true
-        done < <(
-            python3 - "$octelium_users_json" "$active_names_file" <<'PY'
-import json, sys
-
-oct_data = json.loads(sys.argv[1])
-with open(sys.argv[2], encoding="utf-8") as fh:
-    active = {line.strip() for line in fh if line.strip()}
-
-for item in oct_data.get("items", []):
-    spec = item.get("spec") or {}
-    meta = item.get("metadata") or {}
-    name = (meta.get("name") or "").strip()
-    labels = meta.get("labels") or {}
-    if spec.get("type") != "HUMAN" or not name:
-        continue
-    if labels.get("managed-by") == "authentik-sync" and name not in active:
-        print(name)
-PY
-        )
-    fi
-}
-
-cmd_add_user() {
-    require_initialized
-    load_versions
-    local username="" email="" group="oscar-operators" expire_in="30days" dry_run="false"
+    local username="" email="" group="oscar-operators" display_name="" site_slug="" dry_run="false"
     if (($# > 0)) && [[ $1 != --* ]]; then
         username=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
         shift
@@ -884,13 +716,23 @@ cmd_add_user() {
         case $1 in
             --email) email=${2:-}; shift 2 ;;
             --group) group=${2:-}; shift 2 ;;
-            --expire-in) expire_in=${2:-}; shift 2 ;;
+            --role)
+                case "${2:-}" in
+                    admin|oscar-admins) group="oscar-admins" ;;
+                    operator|oscar-operators) group="oscar-operators" ;;
+                    viewer|oscar-viewers) group="oscar-viewers" ;;
+                    *) fail "Invalid --role '${2:-}' (use admin, operator, or viewer)." ;;
+                esac
+                shift 2
+                ;;
+            --name) display_name=${2:-}; shift 2 ;;
+            --site) site_slug=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]'); shift 2 ;;
             --dry-run) dry_run="true"; shift ;;
-            *) fail "Unknown option for add-user: $1" ;;
+            *) fail "Unknown option for invite-user: $1" ;;
         esac
     done
 
-    [[ -n $username ]] || fail "Username is required."
+    [[ -n $username ]] || fail "Username is required (e.g. ./oscar-hub.sh invite-user j.rivera --email j.rivera@example.org)."
     valid_username "$username" || fail "Invalid username: $username"
     [[ -n $email ]] || fail "--email <user@org.tld> is required."
     valid_email "$email" || fail "Invalid email: $email"
@@ -898,141 +740,282 @@ cmd_add_user() {
         oscar-admins|oscar-operators|oscar-viewers) ;;
         *) fail "Invalid --group '$group' (use oscar-admins, oscar-operators, or oscar-viewers)." ;;
     esac
-    valid_duration "$expire_in" || fail "Invalid --expire-in: $expire_in"
+    [[ -n $display_name ]] || display_name="$username"
 
-    local hub_domain user_manifest="$rendered_dir/user-$username.yaml"
+    local hub_domain
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-    cat >"$user_manifest" <<EOF
-kind: User
-metadata:
-  name: $username
-spec:
-  type: HUMAN
-  email: $email
-  groups:
-    - $group
-EOF
-    chmod 0600 "$user_manifest"
+    if [[ -z $site_slug ]]; then
+        local first_site
+        for first_site in "$sites_dir"/*.env; do
+            [[ -f $first_site ]] || continue
+            site_slug=$(read_kv "$first_site" SITE_SLUG)
+            break
+        done
+    elif ! valid_slug "$site_slug"; then
+        fail "Invalid --site slug: $site_slug"
+    fi
 
-    info "Applying Octelium HUMAN user '$username' (group: $group)..."
-    run_octeliumctl "$dry_run" "$hub_domain" apply "$user_manifest"
-    info "Minting clientless browser sign-in credential ($expire_in) for https://$hub_domain/login :"
-    run_octeliumctl "$dry_run" "$hub_domain" create cred --user "$username" --session-type clientless --expire-in "$expire_in"
+    local video_url="https://$hub_domain/"
+    if [[ -n $site_slug ]]; then
+        video_url="https://$site_slug.$hub_domain/video-guides/index.html#34-start-training-sandbox-and-academy"
+    fi
+
+    if [[ $dry_run == true ]]; then
+        info "[dry-run] Would create/update Authentik user '$username' ($email) in '$group' and mint a 1-tap Passkey link."
+        printf 'Step 1 (Passkey Setup): https://auth.%s/if/flow/oscar-passkey-onboarding/?itoken=<generated>\n' "$hub_domain"
+        printf 'Step 2 (Sandbox Video): %s\n' "$video_url"
+        return 0
+    fi
+
+    local api_token recovery_url
+    api_token=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
+    recovery_url=$(python3 - "$hub_domain" "$api_token" "$username" "$email" "$display_name" "$group" <<'PY'
+import json, sys, urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timedelta, timezone
+
+hub_domain, token, username, email, display_name, group_name = sys.argv[1:7]
+base = f"https://auth.{hub_domain}/api/v3"
+
+def api(method, path, payload=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        base + path,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+groups = api("GET", f"/core/groups/?name={urllib.parse.quote(group_name)}").get("results", [])
+if not groups:
+    sys.exit(f"Authentik group '{group_name}' not found.")
+group_pk = groups[0]["pk"]
+
+users = api("GET", f"/core/users/?username={urllib.parse.quote(username)}").get("results", [])
+if users:
+    user = users[0]
+    uid = user["pk"]
+    existing_groups = list(user.get("groups") or [])
+    if group_pk not in existing_groups:
+        existing_groups.append(group_pk)
+    api("PATCH", f"/core/users/{uid}/", {
+        "name": display_name,
+        "email": email,
+        "is_active": True,
+        "groups": existing_groups,
+    })
+else:
+    user = api("POST", "/core/users/", {
+        "username": username,
+        "name": display_name,
+        "email": email,
+        "is_active": True,
+        "type": "internal",
+        "groups": [group_pk],
+    })
+    uid = user["pk"]
+
+expires = (datetime.now(timezone.utc) + timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+rec = api("POST", f"/core/users/{uid}/recovery/", {"expires": expires})
+link = rec.get("link", "")
+if not link:
+    sys.exit("Authentik recovery endpoint did not return a link.")
+if link.startswith("/"):
+    link = f"https://auth.{hub_domain}{link}"
+print(link)
+PY
+)
+
+    cat <<EOF
+
+========================================================================
+Ready-to-Send 2-Step Onboarding Email
+========================================================================
+To:      $email
+Subject: Your OSCAR Passkey Setup & Training Sandbox Quick-Start
+
+Hello $display_name,
+
+Your OSCAR account ($username, role group: $group) is ready.
+
+Step 1 — Set up your 1-tap Passkey (single-use link, valid 72 hours):
+  $recovery_url
+
+Step 2 — Watch the 46-second video showing how to launch the Practice Sandbox & interactive labs:
+  $video_url
+
+Hub Portal (all assigned OSCAR sites):
+  https://$hub_domain/
+========================================================================
+EOF
 }
 
-cmd_remove_user() {
+cmd_apply_acl() {
     require_initialized
-    load_versions
-    local username="" dry_run="false"
-    if (($# > 0)) && [[ $1 != --* ]]; then
-        username=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-        shift
-    fi
+    local dry_run="false"
     while (($# > 0)); do
         case $1 in
             --dry-run) dry_run="true"; shift ;;
-            *) fail "Unknown option for remove-user: $1" ;;
+            *) fail "Unknown option for apply-acl: $1" ;;
         esac
     done
-    [[ -n $username ]] || fail "Username is required."
-    valid_username "$username" || fail "Invalid username: $username"
-    local hub_domain
-    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-    run_octeliumctl "$dry_run" "$hub_domain" delete user "$username"
-    rm -f -- "$rendered_dir/user-$username.yaml"
-    info "Revoked Octelium user '$username'."
+    if [[ $dry_run == true ]]; then
+        info "[dry-run] Would apply $headscale_cfg_dir/acl.hujson to Headscale."
+        return 0
+    fi
+    run_compose exec -T headscale headscale policy set -f /etc/headscale/acl.hujson
+    info "Applied Headscale ACL policy from $headscale_cfg_dir/acl.hujson."
 }
 
 cmd_status() {
     require_initialized
     load_versions
-    local hub_domain with_authentik runtime
+    local hub_domain
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-    with_authentik=$(read_kv "$config_file" WITH_AUTHENTIK)
-    runtime=$(read_kv "$config_file" AUTHENTIK_RUNTIME)
-    printf 'Hub Domain       : %s\n' "$hub_domain"
-    printf 'Octelium Pin     : %s\n' "$OCTELIUM_VERSION"
-    printf 'Authentik Enabled: %s (pin: %s, runtime: %s)\n' "$with_authentik" "$AUTHENTIK_VERSION" "${runtime:-auto}"
-    printf 'Registered Sites :\n'
-    local found=false
-    for site_file in "$sites_dir"/*.yaml; do
+    printf 'Hub Domain        : %s\n' "$hub_domain"
+    printf 'Hub Portal        : https://%s/\n' "$hub_domain"
+    printf 'Authentik Admin   : https://auth.%s/if/admin/\n' "$hub_domain"
+    printf 'WireGuard Control : https://vpn.%s\n' "$hub_domain"
+    printf 'Pinned Versions   : Headscale %s | Tailscale %s | Caddy %s | Authentik %s | Postgres %s\n' \
+        "$HEADSCALE_VERSION" "$TAILSCALE_VERSION" "$CADDY_VERSION" "$AUTHENTIK_VERSION" "$POSTGRES_VERSION"
+    printf 'Registered Sites  :\n'
+    local found=false site_file slug
+    for site_file in "$sites_dir"/*.env; do
         [[ -f $site_file ]] || continue
         found=true
-        local slug=${site_file##*/}
-        slug=${slug%.yaml}
-        printf '  - %s (https://%s.%s | sandbox: https://%s-sandbox.%s)\n' "$slug" "$slug" "$hub_domain" "$slug" "$hub_domain"
+        slug=$(read_kv "$site_file" SITE_SLUG)
+        printf '  - %s (https://%s.%s | sandbox: https://%s-sandbox.%s)\n' \
+            "$slug" "$slug" "$hub_domain" "$slug" "$hub_domain"
     done
-    [[ $found == true ]] || printf '  (none yet — run ./oscar-hub.sh add-site <slug>)\n'
+    [[ $found == true ]] || printf '  (none yet — run sudo ./oscar-hub.sh add-site <slug>)\n'
 
-    if [[ $with_authentik == true ]]; then
-        if [[ $runtime == k8s ]] && command -v kubectl >/dev/null 2>&1; then
-            kubectl -n oscar-authentik get pods 2>/dev/null || true
-        elif [[ -f "$state_dir/authentik.env" ]] && command -v docker >/dev/null 2>&1; then
-            docker compose --project-name oscar-hub-sso \
-                --env-file "$state_dir/authentik.env" \
-                --file "$repo_root/compose.authentik.yaml" \
-                ps || true
+    if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+        printf '\nContainers:\n'
+        run_compose ps || true
+        if run_compose ps --status running --services 2>/dev/null | grep -Fxq headscale; then
+            printf '\nHeadscale WireGuard Nodes:\n'
+            run_compose exec -T headscale headscale nodes list || true
         fi
     fi
+}
+
+cmd_backup() {
+    require_initialized
+    load_versions
+    local out_dir="$state_dir/backups"
+    while (($# > 0)); do
+        case $1 in
+            --output) out_dir=${2:-}; shift 2 ;;
+            *) fail "Unknown option for backup: $1" ;;
+        esac
+    done
+    mkdir -p "$out_dir"
+    chmod 0700 "$out_dir"
+    local ts work_dir archive_path
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    work_dir=$(mktemp -d "$out_dir/.hub-backup-$ts.XXXXXX")
+    chmod 0700 "$work_dir"
+    archive_path="$out_dir/oscar-hub-backup-$ts.tar.gz"
+
+    if run_compose ps --status running --services 2>/dev/null | grep -Fxq authentik-postgres; then
+        info "Dumping Authentik PostgreSQL database..."
+        run_compose exec -T authentik-postgres pg_dump -U authentik -d authentik --clean --if-exists >"$work_dir/authentik.sql"
+    fi
+    if docker volume inspect oscar-hub_headscale_data >/dev/null 2>&1; then
+        info "Archiving Headscale state volume..."
+        docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            -v oscar-hub_headscale_data:/src:ro \
+            -v "$work_dir:/dst" \
+            "docker.io/library/postgres:$POSTGRES_VERSION" \
+            tar -C /src -czf /dst/headscale-data.tar.gz .
+    fi
+    tar -C "$state_dir" --exclude='./backups' -czf "$work_dir/state.tar.gz" .
+    tar -C "$work_dir" -czf "$archive_path" .
+    chmod 0600 "$archive_path"
+    rm -rf -- "$work_dir"
+    info "Hub backup written to $archive_path"
+}
+
+cmd_check_updates() {
+    load_versions
+    printf '%-14s %-16s %-16s\n' "Component" "Pinned" "Latest Upstream"
+    printf '%-14s %-16s %-16s\n' "---------" "------" "---------------"
+    python3 - "$HEADSCALE_VERSION" "$TAILSCALE_VERSION" "$CADDY_VERSION" "$AUTHENTIK_VERSION" <<'PY'
+import json, sys, urllib.request
+
+checks = [
+    ("Headscale", sys.argv[1], "juanfont/headscale"),
+    ("Tailscale", sys.argv[2], "tailscale/tailscale"),
+    ("Caddy",     sys.argv[3], "caddyserver/caddy"),
+    ("Authentik", sys.argv[4], "goauthentik/authentik"),
+]
+for name, pinned, repo in checks:
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/releases/latest",
+            headers={"User-Agent": "oscar-federation-hub-update-check"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            latest = json.loads(r.read().decode("utf-8")).get("tag_name", "unknown")
+    except Exception as exc:
+        latest = f"unreachable ({type(exc).__name__})"
+    print(f"{name:<14} {pinned:<16} {latest:<16}")
+PY
+    printf '\nTo apply tested updates from this repository: git pull && sudo ./oscar-hub.sh upgrade\n'
 }
 
 cmd_upgrade() {
     require_initialized
     load_versions
-    local dry_run="false"
+    local skip_backup="false" dry_run="false"
     while (($# > 0)); do
         case $1 in
+            --skip-backup) skip_backup="true"; shift ;;
             --dry-run) dry_run="true"; shift ;;
             *) fail "Unknown option for upgrade: $1" ;;
         esac
     done
-    local with_authentik runtime
-    with_authentik=$(read_kv "$config_file" WITH_AUTHENTIK)
-    runtime=$(read_kv "$config_file" AUTHENTIK_RUNTIME)
-    if [[ $with_authentik == true ]]; then
-        if [[ $runtime == k8s ]]; then
-            if [[ $dry_run == true ]]; then
-                info "[dry-run] Would update K3s Authentik images to $AUTHENTIK_VERSION."
-            else
-                kubectl -n oscar-authentik set image deploy/authentik-server server="ghcr.io/goauthentik/server:$AUTHENTIK_VERSION"
-                kubectl -n oscar-authentik set image deploy/authentik-worker worker="ghcr.io/goauthentik/server:$AUTHENTIK_VERSION"
-                kubectl -n oscar-authentik rollout status deploy/authentik-server --timeout=300s
-                kubectl -n oscar-authentik rollout status deploy/authentik-worker --timeout=300s
-            fi
-        elif [[ -f "$state_dir/authentik.env" ]]; then
-            sed -i.bak \
-                -e "s/^POSTGRES_VERSION=.*/POSTGRES_VERSION=$POSTGRES_VERSION/" \
-                -e "s/^REDIS_VERSION=.*/REDIS_VERSION=$REDIS_VERSION/" \
-                -e "s/^AUTHENTIK_VERSION=.*/AUTHENTIK_VERSION=$AUTHENTIK_VERSION/" \
-                "$state_dir/authentik.env"
-            rm -f -- "$state_dir/authentik.env.bak"
-            if [[ $dry_run == true ]]; then
-                info "[dry-run] Would pull and recreate Authentik $AUTHENTIK_VERSION containers."
-            else
-                docker compose --project-name oscar-hub-sso \
-                    --env-file "$state_dir/authentik.env" \
-                    --file "$repo_root/compose.authentik.yaml" \
-                    pull
-                docker compose --project-name oscar-hub-sso \
-                    --env-file "$state_dir/authentik.env" \
-                    --file "$repo_root/compose.authentik.yaml" \
-                    up --detach --wait
-            fi
-        fi
+
+    write_compose_env
+    render_all_site_caddyfiles
+    render_portal_html
+
+    if [[ $dry_run == true ]]; then
+        info "[dry-run] Would back up Hub state, pull pinned images (Headscale $HEADSCALE_VERSION, Tailscale $TAILSCALE_VERSION, Caddy $CADDY_VERSION, Authentik $AUTHENTIK_VERSION, Postgres $POSTGRES_VERSION), and recreate containers."
+        return 0
     fi
-    info "Hub configuration synchronized with versions.env (Octelium $OCTELIUM_VERSION / Authentik $AUTHENTIK_VERSION)."
+
+    if [[ $skip_backup != true ]]; then
+        cmd_backup
+    fi
+
+    info "Pulling pinned images from versions.env..."
+    run_compose pull
+    info "Recreating Hub containers with healthchecks..."
+    run_compose up --detach --wait --remove-orphans
+    reload_caddy_if_running "false"
+    info "Hub upgrade completed cleanly."
+    cmd_status
 }
 
 subcommand=${1:-}
 (($# > 0)) && shift || true
 case $subcommand in
+    install-prereqs) cmd_install_prereqs "$@" ;;
     init) cmd_init "$@" ;;
     add-site) cmd_add_site "$@" ;;
     remove-site) cmd_remove_site "$@" ;;
-    sync-users) cmd_sync_users "$@" ;;
-    add-user) cmd_add_user "$@" ;;
-    remove-user) cmd_remove_user "$@" ;;
+    invite-user) cmd_invite_user "$@" ;;
+    apply-acl) cmd_apply_acl "$@" ;;
     status) cmd_status "$@" ;;
+    backup) cmd_backup "$@" ;;
+    check-updates) cmd_check_updates "$@" ;;
     upgrade) cmd_upgrade "$@" ;;
     -h|--help|"") usage ;;
     *) fail "Unknown command '$subcommand'. Run ./oscar-hub.sh --help for usage." ;;

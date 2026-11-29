@@ -1,0 +1,25 @@
+// Strict Deny-By-Default Hub-and-Spoke WireGuard ACL for OSCAR Federation Hub.
+//
+// Security invariant:
+// - ONLY tag:oscar-hub-gateway (the Hub's Caddy/Tailscale reverse proxy) may
+//   initiate TCP connections to tag:oscar-site nodes, and ONLY to OSCAR's HTTPS
+//   gateway (:443) and Practice Sandbox proxy (:18444).
+// - Field sites (tag:oscar-site) CANNOT connect to any other field site or to
+//   the Hub control plane, preventing lateral movement if a field server is
+//   physically compromised.
+{
+  "tagOwners": {
+    "tag:oscar-hub-gateway": ["oscar-hub@"],
+    "tag:oscar-site": ["oscar-sites@"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:oscar-hub-gateway"],
+      "dst": [
+        "tag:oscar-site:443",
+        "tag:oscar-site:18444"
+      ]
+    }
+  ]
+}

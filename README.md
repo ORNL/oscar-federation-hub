@@ -1,125 +1,134 @@
 # OSCAR Federation Hub
 
-Turnkey, self-hosted **Zero-Trust Remote Access** and **Centralized SSO User Management** companion stack for federated [ORNL/oscar](https://github.com/ORNL/oscar) (`3.11.0+`) deployments.
+Turnkey, self-hosted **Zero-Trust Network Access (ZTNA)** and **Centralized SSO / Passkey User Management** stack built entirely with **Docker Compose** for federated [ORNL/oscar](https://github.com/ORNL/oscar) (`4.0.0+`) deployments.
 
-`oscar-federation-hub` combines two open-source components behind a single setup script (`oscar-hub.sh`) so multi-site OSCAR administrators can expose outbound-only sites securely and add or revoke operator access across every federated portal from one place:
+Designed for non-IT administrators and periodic security patching, `oscar-federation-hub` replaces heavy Kubernetes/custom-gateway control planes with three widely audited, battle-tested open-source components managed by a single script (`oscar-hub.sh`):
 
-1. **[Octelium](https://github.com/octelium/octelium)** — Self-hosted Zero-Trust network access (ZTNA) hub. Each remote OSCAR server dials **outbound** over TLS `443` using OSCAR's built-in `oscar-remote-access.sh` / `oscar-remote-access.ps1` sidecar (`compose.octelium.yaml`) — zero inbound firewall port-forwards required at field sites.
-2. **[Authentik](https://goauthentik.io/) *(Optional, `--with-authentik`)*** — Self-hosted OpenID Connect (OIDC) Identity Provider with a browser admin console (`https://auth.hub.example.org/if/admin/`) pre-provisioned via Blueprint with OSCAR's exact RBAC groups (`oscar-admins`, `oscar-operators`, `oscar-viewers`), MFA/Passkey enrollment flows, and wildcard callback matching for `https://<site>.<hub-domain>/login/oidc/callback`.
-
----
-
-## Choose Your Operating Mode
-
-| Capability | Mode A: Browser Admin GUI (`--with-authentik`, Recommended) | Mode B: Lightweight CLI (Default, `octeliumctl` only) |
-| :--- | :--- | :--- |
-| **Outbound Zero-Trust Tunnel (`443`)** | Yes (Octelium) | Yes (Octelium) |
-| **How Admins Add / Disable Users** | Point-and-click web console (`https://auth.<domain>/if/admin/`) with automatic 30s Octelium user/group sync | `./oscar-hub.sh add-user` / `remove-user` CLI |
-| **Role Assignment Across Federated Sites** | Drag user into `oscar-admins`, `oscar-operators`, or `oscar-viewers` | `--group oscar-admins \| oscar-operators \| oscar-viewers` |
-| **1-Click Shortcut Inside OSCAR `/users`** | **Open Federated User Console** button opens Authentik directly | Optional |
-| **Extra Hub RAM Footprint** | ~1.5 GB (Authentik + PostgreSQL + Redis in K3s or Docker; 8 GB total Hub RAM recommended) | Minimal (Octelium cluster only) |
-| **Coexists with Local OSCAR Passkeys?** | **Yes** — local emergency accounts & hardware Passkeys continue working offline on LAN | **Yes** |
+1. **[Headscale](https://github.com/juanfont/headscale) + Official [Tailscale](https://tailscale.com/) WireGuard Client** — Self-hosted WireGuard mesh VPN control plane with a built-in encrypted **DERP relay** over HTTPS (`443`) and strict **deny-by-default Hub-and-Spoke ACLs**. Field OSCAR servers dial outbound with zero inbound firewall ports and zero privileged containers (`TS_USERSPACE=true`, `read_only: true`, `cap_drop: ALL`), and sites are completely isolated from one another.
+2. **[Caddy](https://caddyserver.com/)** — Memory-safe Go reverse proxy providing automatic per-site Let's Encrypt HTTPS (**HTTP-01** — zero cloud DNS API keys stored on the Hub), zero-downtime `caddy reload`, an authenticated **Hub Portal (`https://<hub-domain>/`)**, and streaming-safe WebSocket/SSE proxying over WireGuard.
+3. **[Authentik](https://goauthentik.io/)** (`2026.8+`, zero Redis, zero Docker socket mount) — Central identity provider with a browser admin console (`https://auth.<hub-domain>/if/admin/`), pre-wired OSCAR RBAC groups (`oscar-admins`, `oscar-operators`, `oscar-viewers`), **1-tap single-use Passkey onboarding**, **domain-level forward-auth** enforcing instant revocation at Caddy, and shared **OIDC SSO**.
 
 ---
 
-## Prerequisites on the Central Hub Host
+## Architecture & Security Guarantees
 
-1. A Linux server or VM reachable on TCP/UDP `443` with a wildcard DNS record pointing to it:
-   - `hub.example.org` -> Hub public/VPN IP
-   - `*.hub.example.org` -> Hub public/VPN IP (covers `auth.hub.example.org`, `north-gate.hub.example.org`, `central.hub.example.org`, etc.)
-2. An initialized [Octelium](https://octelium.com/docs) cluster on the Hub host with `octeliumctl` authenticated as admin.
-3. For `--with-authentik`: `oscar-hub.sh` automatically detects **K3s (`kubectl`)** on standard Octelium Hub hosts (`--runtime k8s`) and exposes `https://auth.<domain>` through Octelium's wildcard TLS edge, or falls back to Docker Engine `24+` with `docker compose` v2 (`--runtime docker`).
+- **Zero Client VPN Needed for Operators:** Only the Hub (`hub-tailscale`) and field OSCAR servers (`oscar-tunnel`) join the Headscale WireGuard mesh. Operators and reviewers simply open `https://<site>.<hub-domain>` in any browser with real public HTTPS (so Passkeys work on Windows, macOS, iOS, and Android with zero Root CA install).
+- **100% Unprivileged Zero-Capability Containers:** Both `hub-tailscale` and every field `oscar-tunnel` run in userspace WireGuard mode (`read_only: true`, `cap_drop: ALL`, `no-new-privileges: true`) — no `NET_ADMIN`, no `/dev/net/tun`, no `iptables`, and no `/var/run/docker.sock` mount in Authentik.
+- **Zero Lateral Movement:** Headscale's Hub-and-Spoke ACL (`templates/headscale-acl.hujson.tmpl`) permits *only* `tag:oscar-hub-gateway` to connect to `tag:oscar-site` on ports `443` (live OSCAR) and `18444` (Practice Sandbox proxy). Field sites cannot reach each other or the Hub control plane.
+- **Offline Local Passkeys Always Preserved:** Each OSCAR server keeps local `authSource = "local"` accounts and offline hardware/platform Passkeys untouched on the LAN if wide-area connectivity drops.
+- **Instant Access Revocation:** Because Caddy checks Authentik's embedded forward-auth outpost directly on requests, disabling a user or removing their OSCAR group in Authentik revokes access across all sites immediately — no polling sync timer required.
+
+---
+
+## Prerequisites on the Hub Server
+
+1. A Linux server or VM (Ubuntu 24.04 LTS recommended, 2+ vCPU, 4–8 GB RAM) with:
+   - Inbound **TCP `80`** and **TCP/UDP `443`** open (Caddy HTTPS, ACME HTTP-01, and Headscale embedded DERP relay)
+   - Inbound **UDP `3478`** recommended (Headscale STUN for direct UDP WireGuard; sites behind strict firewalls automatically fall back to outbound **TCP `443`** DERP)
+2. Wildcard DNS pointing to the Hub's public IP:
+   - `hub.example.org` → Hub IP
+   - `*.hub.example.org` → Hub IP (covers `auth.*`, `vpn.*`, `<site>.*`, and `<site>-sandbox.*`)
 
 ---
 
 ## 3-Step Quickstart
 
-### Step 1 — Initialize the Hub
-
-Clone this repository on your central Hub host and initialize either **Mode A (Browser Admin GUI)** or **Mode B (Lightweight CLI)**:
+### Step 1 — Install Docker (if needed) & Initialize the Hub
 
 ```bash
 git clone https://github.com/ORNL/oscar-federation-hub.git
 cd oscar-federation-hub
 
-# Mode A (Recommended): Octelium + Authentik Browser User Console
-./oscar-hub.sh init --domain hub.example.org --with-authentik --admin-email secops@example.org
+# Optional: install official Docker Engine & Compose v2 on Ubuntu/Debian
+sudo ./oscar-hub.sh install-prereqs
 
-# OR Mode B (Lightweight): Octelium CLI-only user management
-./oscar-hub.sh init --domain hub.example.org
+# Initialize secrets, strict WireGuard ACL, Authentik Blueprint, and Caddy HTTPS
+sudo ./oscar-hub.sh init --domain hub.example.org --admin-email secops@example.org
 ```
 
-All generated credentials, OIDC secrets, and site connector tokens are written with `0600` permissions inside `state/` (which is excluded by `.gitignore`).
+All generated credentials and site keys are written with `0600` permissions inside `state/` (excluded by `.gitignore`).
 
 ### Step 2 — Register Each Federated OSCAR Site
 
-Mint a least-privilege workload connector token and publish both the operational site route (`https://north-gate.hub.example.org`) and its isolated ephemeral **Practice Sandbox** subdomain (`https://north-gate-sandbox.hub.example.org` for OSCAR `3.11.5+`, reusing the same connector token with hard browser origin isolation, automatic Let's Encrypt TLS, and shared Passkey `rpId`) in one command:
+Mint a single-use scoped Headscale enrollment key (`tag:oscar-site`) and publish both the operational console (`https://north-gate.hub.example.org`) and its isolated ephemeral **Practice Sandbox** (`https://north-gate-sandbox.hub.example.org`) with zero-downtime Caddy reload:
 
 ```bash
-./oscar-hub.sh add-site north-gate \
-  --display-name "North Gate Portal" \
-  --with-trusted-headers
+sudo ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal"
 ```
 
-Copy `state/tokens/north-gate.token` securely to that OSCAR `3.11.0+` server and run OSCAR's built-in remote-access helper:
+Copy `state/tokens/north-gate.key` securely to that OSCAR server and run OSCAR's built-in remote-access command:
 
 ```bash
-# On Linux OSCAR 3.11.0+
-sudo bash oscar-remote-access.sh configure \
+# Ubuntu Server 24.04 LTS
+sudo bash oscar.sh remote-access enable \
   --domain hub.example.org \
   --service north-gate \
-  --token-file /root/north-gate.token
+  --auth-key-file /root/north-gate.key
+sudo shred -u /root/north-gate.key
 ```
 
 ```powershell
-# Or on Windows 11 WSL2 OSCAR 3.11.0+ (Administrator PowerShell)
-.\oscar-remote-access.ps1 configure `
+# Windows 11 + WSL 2 (Administrator PowerShell)
+.\oscar.bat remote-access enable `
   -Domain hub.example.org `
   -Service north-gate `
-  -TokenFile C:\Users\Admin\north-gate.token
+  -AuthKeyFile C:\Users\Admin\north-gate.key
+Remove-Item -Force C:\Users\Admin\north-gate.key
 ```
 
-### Step 3 — Connect OSCAR Sign-In & Manage Users Centrally
+### Step 3 — Onboard Operators & Reviewers with 1-Tap Passkeys + Training Video
 
-See **[docs/OSCAR_NODE_SETUP.md](docs/OSCAR_NODE_SETUP.md)** for the complete walkthrough of:
-- Wiring **OIDC Single Sign-On** (`https://auth.hub.example.org/application/o/oscar-federation-sso/`) or **Zero-Click Trusted Tunnel Header SSO** (`X-Octelium-User` + `X-Octelium-Groups`) in OSCAR's **Users & Roles -> Sign-In & SSO Policy** tab.
-- Adding the **External SSO User Console URL** (`https://auth.hub.example.org/if/admin/`) so administrators get a 1-click **Open Federated User Console** button inside OSCAR.
-- Supplying a private/lab root CA PEM file (`OIDC Custom CA Certificate Path`) when running on an internal PKI without public Let's Encrypt certificates.
-- Keeping local offline Passkey/password break-glass accounts active alongside federated SSO.
+Either manage users in the browser at **`https://auth.hub.example.org/if/admin/`** (assigning `oscar-admins`, `oscar-operators`, or `oscar-viewers` and clicking **Create recovery link** for a 1-tap Passkey setup link), **or** run one command on the Hub to generate a ready-to-send 2-step onboarding email containing both their single-use Passkey setup link and the direct link to **Video Guide #34** (*Launch the Training Sandbox & Start Your First Lab*):
+
+```bash
+sudo ./oscar-hub.sh invite-user j.rivera \
+  --email j.rivera@example.org \
+  --name "Jordan Rivera" \
+  --group oscar-operators \
+  --site north-gate
+```
+
+See **[docs/OSCAR_NODE_SETUP.md](docs/OSCAR_NODE_SETUP.md)** for wiring **Trusted Tunnel Header SSO (`X-Authentik-Username` + `X-Authentik-Groups`)**, **OIDC SSO**, **Multi-Node Federation (`oscar_fed_*`)**, and offline local break-glass accounts.
 
 ---
 
-## Day-2 Administration Cheat Sheet
+## Day-2 Administration & Security Patching
 
 ```bash
-# Inspect Hub status, pinned versions, registered sites, and Authentik health
-./oscar-hub.sh status
+# Inspect Hub containers, connected WireGuard sites, URLs, and pinned versions
+sudo ./oscar-hub.sh status
 
-# Register another OSCAR server
-./oscar-hub.sh add-site south-dock --display-name "South Dock RPMs" --with-trusted-headers
+# Check pinned versions.env tags against latest upstream GitHub releases
+./oscar-hub.sh check-updates
 
-# Update an existing site's route/headers in place without rotating its connector token
-./oscar-hub.sh add-site south-dock --display-name "South Dock RPMs" --connector-user oscar-node-south-dock --no-mint-token --with-trusted-headers
+# Create an atomic backup of Authentik PostgreSQL, Headscale DB, and state/
+sudo ./oscar-hub.sh backup
 
-# Force an immediate Authentik -> Octelium user/group reconciliation (also runs automatically every 30s)
-./oscar-hub.sh sync-users
+# Apply tested security patches from versions.env (backs up automatically first)
+git pull && sudo ./oscar-hub.sh upgrade
 
-# Decommission a site and revoke its workload token immediately
-./oscar-hub.sh remove-site south-dock
-
-# Mode B (CLI-only): add or revoke a human operator
-./oscar-hub.sh add-user jsmith --email jsmith@example.org --group oscar-operators
-./oscar-hub.sh remove-user jsmith
-
-# Apply tested container version updates from versions.env
-git pull && ./oscar-hub.sh upgrade
+# Remove a decommissioned site (revokes WireGuard access & removes Caddy routes immediately)
+sudo ./oscar-hub.sh remove-site north-gate
 ```
+
+---
+
+## Visual Walkthrough & How-To Video Guides
+
+- **Video Guide #35 — Deploy, Connect & Patch the Zero-Trust Federation Hub (`ORNL/oscar-video-guides`):** [`35-federation-hub-setup-site-connect-and-patching.mp4`](https://github.com/ORNL/oscar-video-guides/blob/main/videos/35-federation-hub-setup-site-connect-and-patching.mp4)
+- **Video Guide #21 — Onboard Authentik SSO Passkey Users & Instant Revocation (`ORNL/oscar-video-guides`):** [`21-federated-sso-passkey-onboarding-and-revocation.mp4`](https://github.com/ORNL/oscar-video-guides/blob/main/videos/21-federated-sso-passkey-onboarding-and-revocation.mp4)
+
+![Authenticated OSCAR Federation Hub Portal showing connected OSCAR sites, Practice Sandbox shortcuts, Authentik Admin Console, and pinned stack versions](docs/images/01-federation-hub-portal.png)
+
+![Authentik Directory Users console showing centralized user accounts and New User / Revoke Sessions / Delete controls](docs/images/02-authentik-users-and-passkey-link.png)
+
+![OSCAR Users & Access Sign-In & SSO Policy showing OIDC SSO and Zero-Trust Tunnel SSO headers X-Authentik-Username and X-Authentik-Groups](docs/images/03-oscar-users-ztna-sso-policy.png)
 
 ---
 
 ## Pinned Versions & Automated Updates
 
-Container tags are pinned in [`versions.env`](versions.env) rather than floating `:latest` tags so field deployments remain reproducible. GitHub Dependabot and `.github/workflows/ci.yml` validate shell syntax (`shellcheck`), Compose rendering, and `tests/test-oscar-hub.sh` automatically on every update.
+Container tags are pinned in [`versions.env`](versions.env) rather than floating `:latest` tags so field deployments remain reproducible and easy to audit. GitHub Dependabot and `.github/workflows/ci.yml` validate `shellcheck`, Docker Compose rendering, Caddyfile syntax, and `tests/test-oscar-hub.sh` automatically on every update.
 
 ## License
 
