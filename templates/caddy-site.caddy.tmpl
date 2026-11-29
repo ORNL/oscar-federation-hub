@@ -54,20 +54,22 @@ __SITE_SLUG__.__HUB_DOMAIN__ {
 
 		# All human browser & OSCAR Viewer traffic: enforce Authentik Zero-Trust Forward-Auth
 		handle {
-			import oscar_authentik_forward_auth
-			header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
-			header @hub_cors_origin Access-Control-Allow-Credentials "true"
-			header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
-			header @hub_cors_origin Vary "Origin"
-			reverse_proxy https://oscar-__SITE_SLUG__.oscar.internal:443 {
-				flush_interval -1
-				header_up Host {http.request.host}
-				header_up X-Forwarded-Proto https
+			route {
+				import oscar_authentik_forward_auth
+				header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
+				header @hub_cors_origin Access-Control-Allow-Credentials "true"
+				header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
+				header @hub_cors_origin Vary "Origin"
+				reverse_proxy https://oscar-__SITE_SLUG__.oscar.internal:443 {
+					flush_interval -1
+					header_up Host {http.request.host}
+					header_up X-Forwarded-Proto https
 __TRUSTED_SECRET_HEADER_LINE__
-				transport http {
-					network_proxy url socks5://hub-tailscale:1055
-					tls_insecure_skip_verify
-					dial_timeout 10s
+					transport http {
+						network_proxy url socks5://hub-tailscale:1055
+						tls_insecure_skip_verify
+						dial_timeout 10s
+					}
 				}
 			}
 		}

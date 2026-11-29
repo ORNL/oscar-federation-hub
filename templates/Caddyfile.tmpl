@@ -22,15 +22,19 @@
 }
 
 (oscar_authentik_forward_auth) {
-	import oscar_strip_spoofed_identity
-	reverse_proxy /outpost.goauthentik.io/* http://authentik-server:9000 {
-		header_up Host {http.request.host}
-		header_up X-Forwarded-Proto https
-	}
-	forward_auth http://authentik-server:9000 {
-		uri /outpost.goauthentik.io/auth/caddy
-		copy_headers X-Authentik-Username X-Authentik-Groups X-Authentik-Email X-Authentik-Name X-Authentik-Uid
-		trusted_proxies private_ranges
+	route {
+		import oscar_strip_spoofed_identity
+		handle /outpost.goauthentik.io/* {
+			reverse_proxy http://authentik-server:9000 {
+				header_up Host {http.request.host}
+				header_up X-Forwarded-Proto https
+			}
+		}
+		forward_auth http://authentik-server:9000 {
+			uri /outpost.goauthentik.io/auth/caddy
+			copy_headers X-Authentik-Username X-Authentik-Groups X-Authentik-Email X-Authentik-Name X-Authentik-Uid
+			trusted_proxies private_ranges
+		}
 	}
 }
 
