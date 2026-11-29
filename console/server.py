@@ -587,12 +587,16 @@ class HubConfig:
             raise ValueError("You cannot suspend your own account or the bootstrap akadmin account.")
         self.authentik_request("PATCH", f"/core/users/{pk}/", {"is_active": bool(is_active)})
         revoked_sessions = 0
-        if not is_active:
+        if not is_active and uname:
             try:
                 sess = self.authentik_request(
-                    "GET", f"/core/authenticated_sessions/?user={pk}&page_size=100"
+                    "GET",
+                    f"/core/authenticated_sessions/?user__username={urllib.parse.quote(uname)}&page_size=100",
                 )
                 for item in sess.get("results", []) if isinstance(sess, dict) else []:
+                    # Strict double-check: never revoke another user's session even if query filtering changes
+                    if item.get("user") != pk:
+                        continue
                     suuid = item.get("uuid")
                     if suuid:
                         try:
