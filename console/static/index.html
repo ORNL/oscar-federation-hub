@@ -299,7 +299,7 @@
 
         <div class="field">
           <label for="invite-username">Username <span aria-hidden="true">*</span></label>
-          <input type="text" id="invite-username" name="username" required pattern="^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="invite-username-help">
+          <input type="text" id="invite-username" name="username" required pattern="^[a-z0-9]([a-z0-9._\-]{0,62}[a-z0-9])?$" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="invite-username-help">
           <span id="invite-username-help" class="hint">Lowercase letters, numbers, dots, underscores, or hyphens (e.g. j.rivera).</span>
         </div>
 
@@ -409,7 +409,7 @@
       <form id="form-add-site" method="POST" action="/api/hub/admin/sites" novalidate>
         <div class="field">
           <label for="site-slug">Site slug (DNS hostname prefix) <span aria-hidden="true">*</span></label>
-          <input type="text" id="site-slug" name="slug" required pattern="^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$" autocorrect="off" autocapitalize="none" spellcheck="false" autofocus aria-describedby="site-slug-help">
+          <input type="text" id="site-slug" name="slug" required pattern="^[a-z0-9]([a-z0-9\-]{0,46}[a-z0-9])?$" autocorrect="off" autocapitalize="none" spellcheck="false" autofocus aria-describedby="site-slug-help">
           <span id="site-slug-help" class="hint">Lowercase letters, numbers, and hyphens (e.g. <code>east-gate</code> creates <code>east-gate.&lt;hub-domain&gt;</code>).</span>
         </div>
 
