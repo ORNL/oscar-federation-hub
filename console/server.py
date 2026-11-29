@@ -579,6 +579,93 @@ class HubConfig:
         }
         return pkg
 
+    def bulk_invite_users(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_users = payload.get("users")
+        if not isinstance(raw_users, list) or not raw_users:
+            raise ValueError("Provide at least one user row to invite.")
+        if len(raw_users) > 100:
+            raise ValueError("Bulk invite is limited to 100 users per batch.")
+        default_site_slug = str(payload.get("siteSlug") or "").strip().lower()
+        if default_site_slug and not SLUG_RE.match(default_site_slug):
+            raise ValueError("Invalid site slug.")
+
+        created_count = 0
+        updated_count = 0
+        failed_count = 0
+        results: list[dict[str, Any]] = []
+
+        for idx, item in enumerate(raw_users, start=1):
+            if not isinstance(item, dict):
+                failed_count += 1
+                results.append(
+                    {
+                        "row": idx,
+                        "username": "",
+                        "name": "",
+                        "email": "",
+                        "role": "",
+                        "ok": False,
+                        "created": False,
+                        "error": "Row must be an object with username and email.",
+                    }
+                )
+                continue
+            row_payload = {
+                "username": item.get("username", ""),
+                "email": item.get("email", ""),
+                "name": item.get("name", ""),
+                "role": item.get("role", "operator"),
+                "siteSlug": item.get("siteSlug") or default_site_slug,
+            }
+            username = str(row_payload["username"] or "").strip().lower()
+            email = str(row_payload["email"] or "").strip()
+            display_name = str(row_payload["name"] or "").strip() or username
+            role = str(row_payload["role"] or "operator").strip().lower()
+            try:
+                pkg = self.invite_user(row_payload)
+                was_created = bool(pkg.get("created", False))
+                if was_created:
+                    created_count += 1
+                else:
+                    updated_count += 1
+                results.append(
+                    {
+                        "row": idx,
+                        "username": pkg["user"]["username"],
+                        "name": pkg["user"]["name"],
+                        "email": pkg["user"]["email"],
+                        "role": pkg["user"]["role"],
+                        "ok": True,
+                        "created": was_created,
+                        "error": "",
+                        "onboarding": pkg,
+                    }
+                )
+            except Exception as exc:
+                failed_count += 1
+                results.append(
+                    {
+                        "row": idx,
+                        "username": username,
+                        "name": display_name,
+                        "email": email,
+                        "role": role,
+                        "ok": False,
+                        "created": False,
+                        "error": str(exc),
+                    }
+                )
+
+        return {
+            "summary": {
+                "total": len(raw_users),
+                "created": created_count,
+                "updated": updated_count,
+                "failed": failed_count,
+            },
+            "results": results,
+        }
+
     def create_recovery_link(self, pk: int, site_slug: str = "") -> dict[str, Any]:
         if site_slug and not SLUG_RE.match(site_slug):
             raise ValueError("Invalid site slug.")
@@ -1112,6 +1199,11 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/hub/admin/users/invite":
                     res = cfg.invite_user(body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/hub/admin/users/bulk-invite":
+                    res = cfg.bulk_invite_users(body)
                     self._send_json(HTTPStatus.OK, res)
                     return
 
