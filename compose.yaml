@@ -228,6 +228,51 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  hub-console:
+    build:
+      context: ./console
+      args:
+        PYTHON_VERSION: "${PYTHON_VERSION:-3.12-alpine}"
+    image: oscar-hub-console:local
+    user: "10003:10003"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HUB_DOMAIN: "${HUB_DOMAIN:-hub.local}"
+      AUTHENTIK_API_BASE: "http://authentik-server:9000/api/v3"
+      HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:-}"
+      HUB_ENV_FILE: "/state/meta/hub.env"
+      HUB_SITES_DIR: "/state/meta/sites"
+      HUB_VERSIONS_FILE: "/state/versions.env"
+      HUB_BACKUPS_DIR: "/state/backups"
+      HUB_CONSOLE_DIR: "/state/console"
+      HUB_SECRETS_DIR: "/run/hub-secrets"
+    volumes:
+      - "./versions.env:/state/versions.env:ro"
+      - "${HUB_STATE_DIR:-./state}/console/meta:/state/meta:ro"
+      - "${HUB_STATE_DIR:-./state}/backups:/state/backups:ro"
+      - "${HUB_STATE_DIR:-./state}/console/data:/state/console:rw"
+      - "${HUB_STATE_DIR:-./state}/console/secrets:/run/hub-secrets:ro"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=3).read()"]
+      start_period: 10s
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hub_internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   caddy:
     image: docker.io/library/caddy:${CADDY_VERSION:-2.11.9-alpine}
     restart: unless-stopped
@@ -243,12 +288,15 @@ services:
         condition: service_healthy
       authentik-server:
         condition: service_healthy
+      hub-console:
+        condition: service_healthy
     ports:
       - "${CADDY_BIND_ADDRESS:-0.0.0.0}:80:80"
       - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443"
       - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443/udp"
     environment:
       OSCAR_TUNNEL_SHARED_SECRET: "${OSCAR_TUNNEL_SHARED_SECRET:-}"
+      HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:-}"
     volumes:
       - "${HUB_STATE_DIR:-./state}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro"
       - "${HUB_STATE_DIR:-./state}/caddy/sites:/etc/caddy/sites:ro"

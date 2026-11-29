@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Unit tests for OSCAR Federation Hub Control Center & Breaking-Change Guard."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "console"))
+
+import compatibility  # noqa: E402
+import server  # noqa: E402
+
+
+class CompatibilityGuardTests(unittest.TestCase):
+    def test_safe_patch_upgrade_allowed(self) -> None:
+        cur = {
+            "HEADSCALE_VERSION": "v0.29.8",
+            "TAILSCALE_VERSION": "v1.104.7",
+            "CADDY_VERSION": "2.11.9-alpine",
+            "AUTHENTIK_VERSION": "2026.8.7",
+            "POSTGRES_VERSION": "16-alpine",
+            "PYTHON_VERSION": "3.12-alpine",
+        }
+        tgt = dict(cur)
+        tgt["HEADSCALE_VERSION"] = "v0.29.9"
+        tgt["AUTHENTIK_VERSION"] = "2026.8.8"
+        plan = compatibility.evaluate_upgrade_plan(cur, tgt, live_pg_major=16)
+        self.assertTrue(plan["canAutoApply"])
+        self.assertFalse(plan["blocked"])
+        self.assertTrue(plan["hasVersionChanges"])
+
+    def test_postgres_major_jump_blocked(self) -> None:
+        cur = {"POSTGRES_VERSION": "16-alpine"}
+        tgt = {"POSTGRES_VERSION": "17-alpine"}
+        plan = compatibility.evaluate_upgrade_plan(cur, tgt, live_pg_major=16)
+        self.assertTrue(plan["blocked"])
+        self.assertFalse(plan["canAutoApply"])
+        self.assertTrue(any("PostgreSQL" in b for b in plan["blockers"]))
+
+    def test_authentik_sequential_minor_allowed_with_backup_note(self) -> None:
+        cur = {"AUTHENTIK_VERSION": "2026.8.7"}
+        tgt = {"AUTHENTIK_VERSION": "2026.10.1"}
+        plan = compatibility.evaluate_upgrade_plan(cur, tgt)
+        self.assertFalse(plan["blocked"])
+        self.assertTrue(any("Authentik" in w for w in plan["warnings"]))
+
+    def test_authentik_skipped_minor_blocked(self) -> None:
+        cur = {"AUTHENTIK_VERSION": "2026.8.7"}
+        tgt = {"AUTHENTIK_VERSION": "2026.12.0"}
+        plan = compatibility.evaluate_upgrade_plan(cur, tgt)
+        self.assertTrue(plan["blocked"])
+        self.assertTrue(any("skips an intermediate minor release" in b for b in plan["blockers"]))
+
+    def test_authentik_downgrade_blocked(self) -> None:
+        cur = {"AUTHENTIK_VERSION": "2026.10.0"}
+        tgt = {"AUTHENTIK_VERSION": "2026.8.7"}
+        plan = compatibility.evaluate_upgrade_plan(cur, tgt)
+        self.assertTrue(plan["blocked"])
+
+    def test_upstream_advisory_classifier(self) -> None:
+        self.assertEqual(
+            compatibility.classify_upstream_delta("Headscale", "v0.29.8", "v0.29.8")["level"],
+            "up-to-date",
+        )
+        self.assertEqual(
+            compatibility.classify_upstream_delta("Caddy", "2.11.9-alpine", "v2.11.10")["level"],
+            "patch",
+        )
+        self.assertEqual(
+            compatibility.classify_upstream_delta("Authentik", "2026.8.7", "version/2026.12.0")["level"],
+            "major",
+        )
+
+
+class HubConsoleServerSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.meta_dir = root / "meta"
+        self.sites_dir = self.meta_dir / "sites"
+        self.backups_dir = root / "backups"
+        self.console_dir = root / "console"
+        self.secrets_dir = root / "secrets"
+        for d in (self.sites_dir, self.backups_dir, self.console_dir / "jobs", self.secrets_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (self.meta_dir / "hub.env").write_text(
+            "HUB_DOMAIN=hub.example.org\nOIDC_CLIENT_ID=oscar-federation-hub\n", encoding="utf-8"
+        )
+        (self.sites_dir / "north-gate.env").write_text(
+            "SITE_SLUG=north-gate\nSITE_DISPLAY_NAME=North Gate Portal\nWITH_TRUSTED_HEADERS=true\n",
+            encoding="utf-8",
+        )
+        (self.secrets_dir / "hub-console-internal-secret.txt").write_text("topsecret-internal-key\n", encoding="utf-8")
+        (self.secrets_dir / "oscar-tunnel-shared-secret.txt").write_text("tunnel-secret-value\n", encoding="utf-8")
+        (self.secrets_dir / "oidc-client-secret.txt").write_text("oidc-secret-value\n", encoding="utf-8")
+        (self.secrets_dir / "authentik-api-token.txt").write_text("ak-token-value\n", encoding="utf-8")
+        (self.backups_dir / "oscar-hub-backup-20261129T120000Z.tar.gz").write_bytes(b"fake-tgz")
+        (self.console_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "agentActive": True,
+                    "updatedAt": "2026-11-29T12:00:00Z",
+                    "wireguardNodes": [
+                        {"name": "oscar-north-gate", "online": True, "ipv4": "100.64.0.5"}
+                    ],
+                    "containers": [{"service": "caddy", "state": "running", "health": "healthy"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        self._env_backup = dict(os.environ)
+        os.environ.update(
+            {
+                "HUB_DOMAIN": "hub.example.org",
+                "HUB_STATIC_DIR": str(REPO_ROOT / "console" / "static"),
+                "HUB_ENV_FILE": str(self.meta_dir / "hub.env"),
+                "HUB_VERSIONS_FILE": str(REPO_ROOT / "versions.env"),
+                "HUB_SITES_DIR": str(self.sites_dir),
+                "HUB_BACKUPS_DIR": str(self.backups_dir),
+                "HUB_CONSOLE_DIR": str(self.console_dir),
+                "HUB_SECRETS_DIR": str(self.secrets_dir),
+                "HUB_CONSOLE_INTERNAL_SECRET": "topsecret-internal-key",
+            }
+        )
+        self.cfg = server.HubConfig()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.cfg))
+        self.port = self.httpd.server_address[1]
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        os.environ.clear()
+        os.environ.update(self._env_backup)
+        self._tmp.cleanup()
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: dict | None = None,
+    ) -> tuple[int, dict, dict[str, str]]:
+        hdrs = {
+            "X-Hub-Internal-Secret": "topsecret-internal-key",
+            "X-Authentik-Username": "admin1",
+            "X-Authentik-Name": "Hub Admin",
+            "X-Authentik-Groups": "oscar-admins",
+            "Sec-Fetch-Site": "same-origin",
+        }
+        if method in ("POST", "DELETE", "PATCH"):
+            hdrs["X-Requested-With"] = "oscar-hub-ui"
+            hdrs["Origin"] = "https://hub.example.org"
+        if headers:
+            hdrs.update(headers)
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, headers=hdrs, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+                parsed = json.loads(raw.decode("utf-8")) if "json" in ctype else {"raw": raw}
+                return resp.status, parsed, dict(resp.headers.items())
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception:
+                parsed = {"raw": raw}
+            return exc.code, parsed, dict(exc.headers.items())
+
+    def test_bypass_without_internal_secret_blocked(self) -> None:
+        code, _, _ = self._req("GET", "/api/hub/overview", headers={"X-Hub-Internal-Secret": "wrong"})
+        self.assertEqual(code, 403)
+
+    def test_cross_site_fetch_metadata_blocked(self) -> None:
+        code, _, hdrs = self._req("GET", "/api/hub/overview", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(code, 403)
+        self.assertIn("Sec-Fetch-Site", hdrs.get("Vary", ""))
+
+    def test_non_admin_isolated_from_admin_endpoints(self) -> None:
+        op_headers = {"X-Authentik-Username": "op1", "X-Authentik-Groups": "oscar-operators"}
+        code, data, _ = self._req("GET", "/api/hub/overview", headers=op_headers)
+        self.assertEqual(code, 200)
+        self.assertFalse(data["me"]["isAdmin"])
+        self.assertEqual(data["sites"][0]["online"], True)
+        self.assertEqual(data["sites"][0]["wireguardIp"], "100.64.0.5")
+
+        for admin_path in (
+            "/api/hub/admin/status",
+            "/api/hub/admin/users",
+            "/api/hub/admin/backups/oscar-hub-backup-20261129T120000Z.tar.gz/download",
+        ):
+            c, _, _ = self._req("GET", admin_path, headers=op_headers)
+            self.assertEqual(c, 403, f"Expected 403 on {admin_path} for operator")
+
+        c, _, _ = self._req("POST", "/api/hub/admin/sso-secrets", headers=op_headers, body={})
+        self.assertEqual(c, 403)
+
+    def test_csrf_missing_header_or_origin_mismatch_blocked(self) -> None:
+        code, _, _ = self._req(
+            "POST", "/api/hub/admin/backups", headers={"X-Requested-With": ""}, body={}
+        )
+        self.assertEqual(code, 403)
+        code, _, _ = self._req(
+            "POST", "/api/hub/admin/backups", headers={"Origin": "https://evil.example"}, body={}
+        )
+        self.assertEqual(code, 403)
+
+    def test_admin_can_queue_site_and_download_backup_safely(self) -> None:
+        code, job, _ = self._req(
+            "POST",
+            "/api/hub/admin/sites",
+            body={"slug": "east-gate", "displayName": "East Gate", "expireIn": "24h"},
+        )
+        self.assertEqual(code, 202)
+        self.assertTrue((self.console_dir / "jobs" / f"{job['jobId']}.request.json").is_file())
+
+        # Invalid slug rejected
+        bad_code, _, _ = self._req(
+            "POST", "/api/hub/admin/sites", body={"slug": "../etc/passwd", "displayName": "Bad"}
+        )
+        self.assertEqual(bad_code, 400)
+
+        # Path traversal on backup download rejected
+        trav_code, _, _ = self._req("GET", "/api/hub/admin/backups/..%2Fhub.env/download")
+        self.assertEqual(trav_code, 400)
+
+        # Legitimate backup download succeeds
+        dl_code, dl_data, _ = self._req(
+            "GET", "/api/hub/admin/backups/oscar-hub-backup-20261129T120000Z.tar.gz/download"
+        )
+        self.assertEqual(dl_code, 200)
+        self.assertEqual(dl_data["raw"], b"fake-tgz")
+
+    def test_html_served_with_strict_csp_and_no_inline_scripts(self) -> None:
+        code, data, hdrs = self._req("GET", "/")
+        self.assertEqual(code, 200)
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertIn("require-trusted-types-for 'script'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+        html = data["raw"].decode("utf-8")
+        self.assertNotIn("onclick=", html.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

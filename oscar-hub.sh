@@ -3,8 +3,9 @@
 # OSCAR Federation Hub CLI
 # Self-hosted Zero-Trust Network Access (ZTNA) stack built with Docker Compose:
 #   - Headscale (WireGuard mesh VPN control plane + embedded DERP relay)
-#   - Caddy (automatic HTTPS via HTTP-01 + reverse proxy + Hub Portal)
+#   - Caddy (automatic HTTPS via HTTP-01 + reverse proxy)
 #   - Authentik (central OIDC, WebAuthn Passkeys & domain forward-auth)
+#   - Hub Control Center (unprivileged Web UI for Sites, Users, Updates & Backups)
 # ==============================================================================
 set -Eeuo pipefail
 
@@ -20,13 +21,22 @@ secrets_dir="$state_dir/secrets"
 tokens_dir="$state_dir/tokens"
 rendered_dir="$state_dir/rendered"
 sites_dir="$state_dir/sites"
+backups_dir="$state_dir/backups"
 headscale_cfg_dir="$state_dir/headscale/config"
 caddy_dir="$state_dir/caddy"
 caddy_sites_dir="$caddy_dir/sites"
 portal_dir="$state_dir/portal"
 ts_state_dir="$state_dir/tailscale-state"
+console_dir="$state_dir/console"
+console_data_dir="$console_dir/data"
+console_jobs_dir="$console_data_dir/jobs"
+console_meta_dir="$console_dir/meta"
+console_secrets_dir="$console_dir/secrets"
 config_file="$state_dir/hub.env"
 compose_env_file="$state_dir/compose.env"
+systemd_dir="${OSCAR_HUB_SYSTEMD_DIR:-/etc/systemd/system}"
+
+LAST_BACKUP_ARCHIVE=""
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -93,7 +103,9 @@ load_versions() {
     CADDY_VERSION=$(read_kv "$versions_file" CADDY_VERSION)
     AUTHENTIK_VERSION=$(read_kv "$versions_file" AUTHENTIK_VERSION)
     POSTGRES_VERSION=$(read_kv "$versions_file" POSTGRES_VERSION)
-    export HEADSCALE_VERSION TAILSCALE_VERSION CADDY_VERSION AUTHENTIK_VERSION POSTGRES_VERSION
+    PYTHON_VERSION=$(read_kv "$versions_file" PYTHON_VERSION)
+    [[ -n $PYTHON_VERSION ]] || PYTHON_VERSION="3.12-alpine"
+    export HEADSCALE_VERSION TAILSCALE_VERSION CADDY_VERSION AUTHENTIK_VERSION POSTGRES_VERSION PYTHON_VERSION
 }
 
 require_initialized() {
@@ -121,14 +133,68 @@ run_compose() {
         "$@"
 }
 
+sync_console_runtime_files() {
+    mkdir -p "$console_data_dir" "$console_jobs_dir" "$console_meta_dir/sites" "$console_secrets_dir" "$backups_dir"
+
+    if [[ -f $config_file ]]; then
+        cp -f -- "$config_file" "$console_meta_dir/hub.env"
+    fi
+
+    # Mirror registered site metadata for unprivileged hub-console (UID 10003) while
+    # preserving strict 0600 root:root permissions on state/sites/*.env.
+    rm -f -- "$console_meta_dir/sites"/*.env
+    local site_file
+    for site_file in "$sites_dir"/*.env; do
+        [[ -f $site_file ]] || continue
+        cp -f -- "$site_file" "$console_meta_dir/sites/$(basename -- "$site_file")"
+    done
+
+    # Mirror ONLY the 4 secrets needed by hub-console (least privilege: Postgres password,
+    # Authentik secret key, bootstrap password, and WireGuard auth key are never mounted).
+    local sec_name
+    for sec_name in \
+        authentik-api-token.txt \
+        oscar-tunnel-shared-secret.txt \
+        oidc-client-secret.txt \
+        hub-console-internal-secret.txt; do
+        if [[ -f "$secrets_dir/$sec_name" ]]; then
+            cp -f -- "$secrets_dir/$sec_name" "$console_secrets_dir/$sec_name"
+        fi
+    done
+
+    chmod 0750 "$console_dir" "$console_meta_dir" "$console_meta_dir/sites" "$console_data_dir"
+    chmod 0770 "$console_jobs_dir"
+    chmod 0700 "$console_secrets_dir"
+    chmod 0600 "$console_secrets_dir"/*.txt 2>/dev/null || true
+    chmod 0600 "$console_meta_dir/hub.env" 2>/dev/null || true
+    chmod 0600 "$console_meta_dir/sites"/*.env 2>/dev/null || true
+
+    if [[ $(id -u) -eq 0 ]]; then
+        chown -R 10003:10003 "$console_meta_dir" "$console_secrets_dir" "$console_data_dir"
+        chmod 0500 "$console_secrets_dir"
+        chmod 0400 "$console_secrets_dir"/*.txt 2>/dev/null || true
+        chmod 0400 "$console_meta_dir/hub.env" 2>/dev/null || true
+        chmod 0400 "$console_meta_dir/sites"/*.env 2>/dev/null || true
+        chown root:10003 "$backups_dir"
+        chmod 0750 "$backups_dir"
+        local bfile
+        for bfile in "$backups_dir"/oscar-hub-backup-*.tar.gz; do
+            [[ -f $bfile ]] || continue
+            chown root:10003 "$bfile"
+            chmod 0640 "$bfile"
+        done
+    fi
+}
+
 write_compose_env() {
-    local hub_domain pg_pass ak_secret ak_bootstrap ak_token tunnel_secret admin_email bind_addr stun_bind
+    local hub_domain pg_pass ak_secret ak_bootstrap ak_token tunnel_secret console_secret admin_email bind_addr stun_bind
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     pg_pass=$(tr -d '\r\n' <"$secrets_dir/authentik-postgres-password.txt")
     ak_secret=$(tr -d '\r\n' <"$secrets_dir/authentik-secret-key.txt")
     ak_bootstrap=$(tr -d '\r\n' <"$secrets_dir/authentik-bootstrap-password.txt")
     ak_token=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
     tunnel_secret=$(tr -d '\r\n' <"$secrets_dir/oscar-tunnel-shared-secret.txt")
+    console_secret=$(ensure_secret_file "$secrets_dir/hub-console-internal-secret.txt" 24)
     admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
     bind_addr=$(read_kv "$config_file" CADDY_BIND_ADDRESS)
     stun_bind=$(read_kv "$config_file" HEADSCALE_STUN_BIND)
@@ -141,10 +207,12 @@ TAILSCALE_VERSION=$TAILSCALE_VERSION
 CADDY_VERSION=$CADDY_VERSION
 AUTHENTIK_VERSION=$AUTHENTIK_VERSION
 POSTGRES_VERSION=$POSTGRES_VERSION
+PYTHON_VERSION=$PYTHON_VERSION
 HUB_HEADSCALE_URL=https://vpn.$hub_domain
 CADDY_BIND_ADDRESS=${bind_addr:-0.0.0.0}
 HEADSCALE_STUN_BIND=${stun_bind:-0.0.0.0}
 OSCAR_TUNNEL_SHARED_SECRET=$tunnel_secret
+HUB_CONSOLE_INTERNAL_SECRET=$console_secret
 AUTHENTIK_POSTGRES_USER=authentik
 AUTHENTIK_POSTGRES_DB=authentik
 AUTHENTIK_POSTGRES_PASSWORD=$pg_pass
@@ -272,6 +340,151 @@ reload_caddy_if_running() {
     fi
 }
 
+detect_live_postgres_major() {
+    local pg_ver=""
+    if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+        if run_compose ps --status running --services 2>/dev/null | grep -Fxq authentik-postgres; then
+            pg_ver=$(run_compose exec -T authentik-postgres sh -c 'cat /var/lib/postgresql/data/PG_VERSION 2>/dev/null || true' | tr -dc '0-9' || true)
+        fi
+    fi
+    printf '%s' "$pg_ver"
+}
+
+publish_host_status() {
+    [[ -f $config_file ]] || return 0
+    mkdir -p "$console_data_dir"
+
+    local agent_active="false"
+    if [[ ${OSCAR_HUB_IN_AGENT:-0} == 1 ]]; then
+        agent_active="true"
+    elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet oscar-hub-agent.path 2>/dev/null; then
+        agent_active="true"
+    fi
+
+    local containers_raw="[]" nodes_raw="[]" live_pg="" git_commit="" git_branch="" git_date=""
+    if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+        containers_raw=$(run_compose ps --format json 2>/dev/null || printf '[]')
+        if run_compose ps --status running --services 2>/dev/null | grep -Fxq headscale; then
+            nodes_raw=$(run_compose exec -T headscale headscale nodes list -o json 2>/dev/null || printf '[]')
+        fi
+        live_pg=$(detect_live_postgres_major)
+    fi
+    if command -v git >/dev/null 2>&1 && [[ -d "$repo_root/.git" ]]; then
+        git_commit=$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || true)
+        git_branch=$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+        git_date=$(git -C "$repo_root" log -1 --format=%cI HEAD 2>/dev/null || true)
+    fi
+
+    local status_tmp="$console_data_dir/.status.json.tmp.$$"
+    python3 - "$status_tmp" "$agent_active" "$containers_raw" "$nodes_raw" "$live_pg" "$git_commit" "$git_branch" "$git_date" "$state_dir" <<'PY'
+import datetime as dt, json, os, shutil, sys
+
+out_path, agent_str, containers_raw, nodes_raw, live_pg, git_commit, git_branch, git_date, state_dir = sys.argv[1:10]
+
+containers = []
+raw_c = containers_raw.strip()
+if raw_c:
+    try:
+        parsed = json.loads(raw_c)
+        rows = parsed if isinstance(parsed, list) else [parsed]
+    except json.JSONDecodeError:
+        rows = []
+        for line in raw_c.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    for r in rows:
+        if isinstance(r, dict):
+            containers.append({
+                "name": r.get("Name", ""),
+                "service": r.get("Service", ""),
+                "state": r.get("State", ""),
+                "health": r.get("Health", ""),
+                "status": r.get("Status", ""),
+            })
+
+wg_nodes = []
+try:
+    parsed_n = json.loads(nodes_raw.strip() or "[]") or []
+    for n in parsed_n:
+        if not isinstance(n, dict):
+            continue
+        ips = n.get("ip_addresses") or n.get("ipAddresses") or []
+        ipv4 = next((ip for ip in ips if "." in str(ip)), "")
+        last_seen = n.get("last_seen") or n.get("lastSeen") or ""
+        if isinstance(last_seen, dict) and "seconds" in last_seen:
+            last_seen = dt.datetime.fromtimestamp(int(last_seen["seconds"]), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        wg_nodes.append({
+            "id": n.get("id"),
+            "name": n.get("name", ""),
+            "givenName": n.get("given_name") or n.get("givenName") or "",
+            "online": bool(n.get("online", False)),
+            "ipv4": ipv4,
+            "lastSeen": str(last_seen),
+        })
+except Exception:
+    pass
+
+ram_total_mib = 0
+ram_used_mib = 0
+try:
+    mem = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) >= 2:
+                mem[parts[0].rstrip(":")] = int(parts[1])
+    total_kb = mem.get("MemTotal", 0)
+    avail_kb = mem.get("MemAvailable", 0)
+    ram_total_mib = round(total_kb / 1024)
+    ram_used_mib = round(max(0, total_kb - avail_kb) / 1024)
+except Exception:
+    pass
+
+disk_avail_gib = 0
+disk_used_pct = 0
+try:
+    du = shutil.disk_usage(state_dir if os.path.exists(state_dir) else "/")
+    disk_avail_gib = round(du.free / (1024 ** 3), 1)
+    disk_used_pct = round((du.used / du.total) * 100) if du.total else 0
+except Exception:
+    pass
+
+payload = {
+    "agentActive": agent_str == "true",
+    "updatedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "containers": containers,
+    "wireguardNodes": wg_nodes,
+    "resources": {
+        "ramUsedMiB": ram_used_mib,
+        "ramTotalMiB": ram_total_mib,
+        "diskAvailGiB": disk_avail_gib,
+        "diskUsedPct": disk_used_pct,
+    },
+    "git": {
+        "commit": git_commit,
+        "branch": git_branch,
+        "commitDate": git_date,
+    },
+    "livePostgresMajor": int(live_pg) if live_pg.isdigit() else None,
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2)
+    fh.write("\n")
+PY
+    mv -f -- "$status_tmp" "$console_data_dir/status.json"
+    if [[ $(id -u) -eq 0 ]]; then
+        chown 10003:10003 "$console_data_dir/status.json"
+        chmod 0640 "$console_data_dir/status.json"
+    else
+        chmod 0644 "$console_data_dir/status.json"
+    fi
+}
+
 ensure_headscale_user_id() {
     local username=$1 users_json uid
     users_json=$(run_compose exec -T headscale headscale users list -o json)
@@ -316,12 +529,12 @@ usage() {
 Usage: ./oscar-hub.sh <command> [options]
 
 OSCAR Federation Hub — Self-Hosted Zero-Trust Network Access (Docker Compose)
-Stack: Headscale (WireGuard mesh + embedded DERP) + Caddy (HTTPS) + Authentik (SSO/Passkeys)
+Stack: Headscale (WireGuard mesh + embedded DERP) + Caddy (HTTPS) + Authentik (SSO/Passkeys) + Hub Control Center UI
 
 Commands:
   install-prereqs  Install Docker Engine & Compose v2 on Ubuntu/Debian (run as root)
 
-  init             Initialize secrets, configs, strict WireGuard ACL, and start the Hub
+  init             Initialize secrets, configs, strict WireGuard ACL, Hub UI, and host agent
                    Options:
                      --domain <hub.example.org>      Base Hub domain (required)
                      --admin-email <admin@org.tld>   ACME TLS & Authentik bootstrap email (default: admin@<domain>)
@@ -348,21 +561,30 @@ Commands:
                    Options:
                      <username>                      Lowercase username (e.g. j.rivera)
                      --email <user@org.tld>          User email address (required)
-                     --group <group>                 oscar-admins | oscar-operators | oscar-viewers (default: oscar-operators)
+                     --role <role>                   admin | operator | viewer (default: operator)
+                     --group <group>                 oscar-admins | oscar-operators | oscar-viewers
                      --name "<Full Name>"            Display name (default: username)
                      --site <site-slug>              Site slug for the Video Guide #34 direct link (default: first site)
                      --dry-run                       Preview API action without contacting Authentik
 
   apply-acl        Re-apply state/headscale/config/acl.hujson to Headscale
   status           Show container health, connected WireGuard sites, URLs, and pinned versions
-  backup           Create an atomic encrypted-ready backup of Authentik DB, Headscale DB, and state/
+  backup           Create an atomic backup of Authentik DB, Headscale DB, and state/
                    Options:
                      --output <dir>                  Output directory (default: <state>/backups)
-  check-updates    Compare pinned versions.env tags against latest upstream GitHub releases
-  upgrade          Back up the Hub, pull pinned versions.env images, rolling-recreate containers, and verify health
+  restore          Restore Authentik DB, Headscale state, and Hub config from a backup archive
                    Options:
+                     <archive.tar.gz>                Backup archive path (required)
+                     --no-safety-backup              Skip automatic pre-restore emergency snapshot
+  check-updates    Compare pinned versions.env tags against latest upstream GitHub releases
+  upgrade          Run breaking-change guards, back up the Hub, pull pinned images, upgrade, and auto-rollback on failure
+                   Options:
+                     --pull                          Fast-forward git pull tested ORNL Hub changes before upgrading
                      --skip-backup                   Skip automatic pre-upgrade backup
-                     --dry-run                       Preview upgrade without pulling or restarting containers
+                     --allow-major-postgres          Override PostgreSQL major-version guard (advanced)
+                     --dry-run                       Preview upgrade and run pre-flight compatibility checks only
+  install-agent    Install & enable the hardened systemd host agent for the Hub Control Center UI (run as root)
+  agent-tick       Process queued UI operations and refresh Hub Control Center status (invoked by systemd)
 EOF
 }
 
@@ -390,6 +612,271 @@ cmd_install_prereqs() {
     apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin >/dev/null
     systemctl enable --now docker
     info "Installed: $(docker --version) / $(docker compose version)"
+}
+
+cmd_install_agent() {
+    require_initialized
+    [[ $(id -u) -eq 0 ]] || fail "install-agent must be run as root (sudo ./oscar-hub.sh install-agent)."
+    command -v systemctl >/dev/null 2>&1 || fail "systemd is required to install oscar-hub-agent."
+    load_versions
+    sync_console_runtime_files
+
+    cat >"$systemd_dir/oscar-hub-agent.service" <<EOF
+[Unit]
+Description=OSCAR Federation Hub Host Maintenance Agent
+After=docker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1800
+Environment=OSCAR_HUB_STATE_DIR=$state_dir
+Environment=OSCAR_HUB_IN_AGENT=1
+ExecStart=/bin/bash $repo_root/oscar-hub.sh agent-tick
+EOF
+
+    cat >"$systemd_dir/oscar-hub-agent.path" <<EOF
+[Unit]
+Description=Watch OSCAR Federation Hub UI Operation Queue
+
+[Path]
+DirectoryNotEmpty=$console_jobs_dir
+Unit=oscar-hub-agent.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat >"$systemd_dir/oscar-hub-agent.timer" <<EOF
+[Unit]
+Description=Refresh OSCAR Federation Hub Live Telemetry
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now oscar-hub-agent.path >/dev/null 2>&1 || true
+    systemctl enable --now oscar-hub-agent.timer >/dev/null 2>&1 || true
+    OSCAR_HUB_IN_AGENT=1 publish_host_status
+    info "Installed and activated oscar-hub-agent (.path + .timer)."
+}
+
+cmd_agent_tick() {
+    require_initialized
+    load_versions
+    mkdir -p "$console_dir" "$console_data_dir" "$console_jobs_dir"
+
+    exec 9>"$console_dir/.agent.lock"
+    if ! flock -n 9; then
+        return 0
+    fi
+
+    # Scrub any minted enrollment keys older than 15 minutes and prune job results > 24h
+    python3 - "$console_jobs_dir" <<'PY'
+import json, os, time
+from pathlib import Path
+
+jobs_dir = Path(os.sys.argv[1])
+now = time.time()
+for p in jobs_dir.glob("*.result.json"):
+    try:
+        st = p.stat()
+        age = now - st.st_mtime
+        if age > 86400:
+            p.unlink(missing_ok=True)
+            continue
+        if age > 900:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            res = data.get("result")
+            if isinstance(res, dict) and res.get("enrollmentKey"):
+                res.pop("enrollmentKey", None)
+                res["enrollmentKeyExpiredFromUi"] = True
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, p)
+    except Exception:
+        pass
+PY
+
+    local req_file
+    for req_file in "$console_jobs_dir"/*.request.json; do
+        [[ -f $req_file ]] || continue
+        local processing="$req_file.processing.$$"
+        mv -f -- "$req_file" "$processing" 2>/dev/null || continue
+
+        local job_id action requested_by created_at p_slug p_display p_expire p_trusted p_filename p_pull
+        eval "$(python3 - "$processing" <<'PY'
+import json, shlex, sys
+try:
+    d = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+except Exception:
+    d = {}
+params = d.get("params") if isinstance(d.get("params"), dict) else {}
+vals = {
+    "job_id": str(d.get("jobId") or ""),
+    "action": str(d.get("action") or ""),
+    "requested_by": str(d.get("requestedBy") or "admin"),
+    "created_at": str(d.get("createdAt") or ""),
+    "p_slug": str(params.get("slug") or ""),
+    "p_display": str(params.get("displayName") or ""),
+    "p_expire": str(params.get("expireIn") or "24h"),
+    "p_trusted": "true" if params.get("withTrustedHeaders", True) else "false",
+    "p_filename": str(params.get("filename") or ""),
+    "p_pull": "true" if params.get("pullRepo", True) else "false",
+}
+for k, v in vals.items():
+    print(f"{k}={shlex.quote(v)}")
+PY
+)"
+        rm -f -- "$processing"
+        [[ -n $job_id ]] || continue
+
+        local res_file="$console_jobs_dir/$job_id.result.json"
+        local log_file
+        log_file=$(mktemp "$console_dir/.job-$job_id.XXXXXX.log")
+
+        write_job_state() {
+            local j_state=$1 j_stage=$2 j_progress=$3 j_msg=$4 j_result_json=${5:-"{}"}
+            python3 - "$res_file" "$job_id" "$action" "$requested_by" "$created_at" "$j_state" "$j_stage" "$j_progress" "$j_msg" "$log_file" "$j_result_json" <<'PY'
+import datetime as dt, json, os, sys
+
+res_path, job_id, action, req_by, created_at, st, stage, prog, msg, log_path, res_json = sys.argv[1:12]
+now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+try:
+    log_txt = open(log_path, "r", encoding="utf-8", errors="replace").read()[-16000:]
+except OSError:
+    log_txt = ""
+try:
+    res_obj = json.loads(res_json) if res_json else {}
+except Exception:
+    res_obj = {}
+payload = {
+    "jobId": job_id,
+    "action": action,
+    "state": st,
+    "stage": stage,
+    "progress": int(prog),
+    "message": msg,
+    "requestedBy": req_by,
+    "createdAt": created_at or now,
+    "updatedAt": now,
+    "completedAt": now if st in ("completed", "failed", "rolled-back") else "",
+    "log": log_txt,
+    "result": res_obj,
+}
+tmp = f"{res_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, res_path)
+PY
+            if [[ $(id -u) -eq 0 ]]; then
+                chown 10003:10003 "$res_file"
+                chmod 0640 "$res_file"
+            fi
+        }
+
+        write_job_state "running" "Running $action" 25 "Executing allowlisted Hub operation '$action'..."
+        local rc=0 extra_json="{}" hub_domain
+        hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+
+        case $action in
+            add-site)
+                if ! valid_slug "$p_slug" || ! valid_hs_expiration "$p_expire"; then
+                    printf 'Rejected invalid add-site parameters.\n' >"$log_file"
+                    rc=1
+                else
+                    local hdr_flag="--with-trusted-headers"
+                    [[ $p_trusted == false ]] && hdr_flag="--no-trusted-headers"
+                    bash "$repo_root/oscar-hub.sh" add-site "$p_slug" \
+                        --display-name "${p_display:-OSCAR Site ($p_slug)}" \
+                        --expire-in "$p_expire" \
+                        "$hdr_flag" >"$log_file" 2>&1 || rc=$?
+                    if [[ $rc -eq 0 && -f "$tokens_dir/$p_slug.key" ]]; then
+                        local minted_key
+                        minted_key=$(tr -d '\r\n' <"$tokens_dir/$p_slug.key")
+                        extra_json=$(python3 - "$p_slug" "$hub_domain" "$minted_key" <<'PY'
+import json, sys
+slug, dom, key = sys.argv[1:4]
+linux_cmd = (
+    f"sudo bash oscar.sh remote-access enable \\\n"
+    f"  --domain {dom} \\\n"
+    f"  --service {slug} \\\n"
+    f"  --auth-key-file /root/{slug}.key\n"
+    f"sudo shred -u /root/{slug}.key"
+)
+win_cmd = (
+    f".\\oscar.bat remote-access enable `\n"
+    f"  -Domain {dom} `\n"
+    f"  -Service {slug} `\n"
+    f"  -AuthKeyFile C:\\Users\\Admin\\{slug}.key\n"
+    f"Remove-Item -Force C:\\Users\\Admin\\{slug}.key"
+)
+print(json.dumps({
+    "slug": slug,
+    "enrollmentKey": key,
+    "linuxCommand": linux_cmd,
+    "windowsCommand": win_cmd,
+}))
+PY
+)
+                    fi
+                fi
+                ;;
+            remove-site)
+                if ! valid_slug "$p_slug"; then
+                    printf 'Rejected invalid site slug.\n' >"$log_file"
+                    rc=1
+                else
+                    bash "$repo_root/oscar-hub.sh" remove-site "$p_slug" >"$log_file" 2>&1 || rc=$?
+                fi
+                ;;
+            backup)
+                bash "$repo_root/oscar-hub.sh" backup >"$log_file" 2>&1 || rc=$?
+                ;;
+            restore)
+                if [[ ! $p_filename =~ ^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$ || ! -f "$backups_dir/$p_filename" ]]; then
+                    printf 'Rejected invalid backup archive filename.\n' >"$log_file"
+                    rc=1
+                else
+                    bash "$repo_root/oscar-hub.sh" restore "$backups_dir/$p_filename" >"$log_file" 2>&1 || rc=$?
+                fi
+                ;;
+            upgrade)
+                local pull_args=()
+                [[ $p_pull == true ]] && pull_args=(--pull)
+                bash "$repo_root/oscar-hub.sh" upgrade "${pull_args[@]}" >"$log_file" 2>&1 || rc=$?
+                ;;
+            apply-acl)
+                bash "$repo_root/oscar-hub.sh" apply-acl >"$log_file" 2>&1 || rc=$?
+                ;;
+            refresh-status)
+                printf 'Refreshed Hub container, WireGuard peer, and host resource telemetry.\n' >"$log_file"
+                rc=0
+                ;;
+            *)
+                printf 'Rejected unknown action: %s\n' "$action" >"$log_file"
+                rc=1
+                ;;
+        esac
+
+        if [[ $rc -eq 0 ]]; then
+            write_job_state "completed" "Completed" 100 "Hub operation '$action' completed cleanly." "$extra_json"
+        elif grep -Fq "automatically rolled back" "$log_file" 2>/dev/null; then
+            write_job_state "rolled-back" "Rolled Back Safely" 100 "Upgrade failed health verification and was automatically rolled back to the pre-upgrade backup."
+        else
+            write_job_state "failed" "Failed" 100 "Hub operation '$action' failed. Expand command output for details."
+        fi
+        rm -f -- "$log_file"
+    done
+
+    sync_console_runtime_files
+    OSCAR_HUB_IN_AGENT=1 publish_host_status
 }
 
 cmd_init() {
@@ -425,7 +912,7 @@ cmd_init() {
 
     load_versions
 
-    mkdir -p "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" \
+    mkdir -p "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$backups_dir" \
         "$headscale_cfg_dir" "$caddy_sites_dir" "$portal_dir" "$ts_state_dir"
     chmod 0700 "$state_dir" "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir"
     chmod 0755 "$headscale_cfg_dir" "$caddy_dir" "$caddy_sites_dir" "$portal_dir"
@@ -441,6 +928,7 @@ cmd_init() {
     ensure_secret_file "$secrets_dir/authentik-bootstrap-password.txt" 16 >/dev/null
     ensure_secret_file "$secrets_dir/authentik-api-token.txt" 24 >/dev/null
     ensure_secret_file "$secrets_dir/oscar-tunnel-shared-secret.txt" 24 >/dev/null
+    ensure_secret_file "$secrets_dir/hub-console-internal-secret.txt" 24 >/dev/null
     if [[ ! -f "$secrets_dir/hub-tailscale-auth-key.txt" ]]; then
         : >"$secrets_dir/hub-tailscale-auth-key.txt"
         chmod 0600 "$secrets_dir/hub-tailscale-auth-key.txt"
@@ -489,17 +977,18 @@ EOF
         "$repo_root/blueprints/oscar-federation.yaml.tmpl" >"$rendered_dir/oscar-federation.yaml"
     chmod 0644 "$rendered_dir/oscar-federation.yaml"
 
-    # 3. Render Caddyfile, registered site routes & Hub Portal HTML
+    # 3. Render Caddyfile, registered site routes, Hub Portal & unprivileged Control Center files
     write_compose_env
     render_all_site_caddyfiles
     render_portal_html
+    sync_console_runtime_files
 
     if [[ $dry_run == true ]]; then
-        info "[dry-run] Rendered Headscale, Caddy, Authentik Blueprint, and Docker Compose environment under $state_dir."
+        info "[dry-run] Rendered Headscale, Caddy, Authentik Blueprint, Hub Control Center, and Docker Compose environment under $state_dir."
     else
         command -v docker >/dev/null 2>&1 || fail "Docker is not installed. Run: sudo ./oscar-hub.sh install-prereqs"
-        info "Starting Headscale, Authentik, and Caddy containers..."
-        run_compose up --detach --wait headscale authentik-postgres authentik-server authentik-worker caddy
+        info "Building Hub Control Center and starting Headscale, Authentik, and Caddy containers..."
+        run_compose up --build --detach --wait headscale authentik-postgres authentik-server authentik-worker hub-console caddy
 
         info "Initializing Headscale users (oscar-hub, oscar-sites) and strict Hub-and-Spoke ACL..."
         local hub_uid
@@ -539,6 +1028,12 @@ req = urllib.request.Request(
 )
 urllib.request.urlopen(req, timeout=10).read()
 PY
+
+        if [[ $(id -u) -eq 0 && -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+            cmd_install_agent
+        else
+            publish_host_status
+        fi
     fi
 
     cat <<EOF
@@ -547,25 +1042,25 @@ PY
 OSCAR Federation Hub Initialized ($domain)
 ========================================================================
 Stack            : Headscale $HEADSCALE_VERSION + Tailscale $TAILSCALE_VERSION + Caddy $CADDY_VERSION + Authentik $AUTHENTIK_VERSION
-Hub Portal URL   : https://$domain/
+Hub Control UI   : https://$domain/  (Manage Sites, Users/Invites, Updates & Backups in browser!)
 Authentik Console: https://auth.$domain/if/admin/
 WireGuard Control: https://vpn.$domain
 Bootstrap User   : akadmin
 Bootstrap Secret : $secrets_dir/authentik-bootstrap-password.txt
 Pre-Created Roles: oscar-admins, oscar-operators, oscar-viewers
 
-Next step — register each OSCAR server:
+Next step — register each OSCAR server (via Hub Control UI -> "+ Add OSCAR Site" or CLI):
   sudo ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal"
 
 OSCAR Node "Users & Access -> Sign-In & SSO Policy" Settings:
   Enable Trusted Tunnel Header SSO : ON
   Verified User Header             : X-Authentik-Username
   Verified Groups Header           : X-Authentik-Groups
-  Tunnel Shared Secret             : (see $secrets_dir/oscar-tunnel-shared-secret.txt)
+  Tunnel Shared Secret             : (see Hub UI -> Sites & Tunnels -> Zero-Click SSO Setup Values)
   OIDC Issuer URL (optional)       : https://auth.$domain/application/o/oscar-federation-sso/
   OIDC Client ID                   : $oidc_client_id
-  OIDC Client Secret               : (see $secrets_dir/oidc-client-secret.txt)
-  External SSO Admin Console URL   : https://auth.$domain/if/admin/
+  OIDC Client Secret               : (see Hub UI -> Sites & Tunnels -> Zero-Click SSO Setup Values)
+  External SSO Admin Console URL   : https://$domain/
 ========================================================================
 EOF
 }
@@ -608,8 +1103,8 @@ EOF
     chmod 0600 "$sites_dir/$site_slug.env"
 
     render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers"
-
     render_portal_html
+    sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
 
     local key_file="$tokens_dir/$site_slug.key"
@@ -628,6 +1123,8 @@ EOF
             chmod 0600 "$key_file"
         fi
     fi
+
+    [[ $dry_run == true ]] || publish_host_status
 
     cat <<EOF
 
@@ -666,8 +1163,8 @@ EOF
    Enable Trusted Tunnel Header SSO : ON
    Verified User Header             : X-Authentik-Username
    Verified Groups Header           : X-Authentik-Groups
-   Tunnel Shared Secret             : (see $secrets_dir/oscar-tunnel-shared-secret.txt)
-   External SSO Admin Console URL   : https://auth.$hub_domain/if/admin/
+   Tunnel Shared Secret             : (see Hub UI or $secrets_dir/oscar-tunnel-shared-secret.txt)
+   External SSO Admin Console URL   : https://$hub_domain/
 ========================================================================
 EOF
     fi
@@ -699,7 +1196,9 @@ cmd_remove_site() {
 
     rm -f -- "$sites_dir/$site_slug.env" "$caddy_sites_dir/$site_slug.caddy" "$tokens_dir/$site_slug.key"
     render_portal_html
+    sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
+    [[ $dry_run == true ]] || publish_host_status
     info "Removed site '$site_slug'."
 }
 
@@ -879,11 +1378,11 @@ cmd_status() {
     local hub_domain
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     printf 'Hub Domain        : %s\n' "$hub_domain"
-    printf 'Hub Portal        : https://%s/\n' "$hub_domain"
+    printf 'Hub Control UI    : https://%s/\n' "$hub_domain"
     printf 'Authentik Admin   : https://auth.%s/if/admin/\n' "$hub_domain"
     printf 'WireGuard Control : https://vpn.%s\n' "$hub_domain"
-    printf 'Pinned Versions   : Headscale %s | Tailscale %s | Caddy %s | Authentik %s | Postgres %s\n' \
-        "$HEADSCALE_VERSION" "$TAILSCALE_VERSION" "$CADDY_VERSION" "$AUTHENTIK_VERSION" "$POSTGRES_VERSION"
+    printf 'Pinned Versions   : Headscale %s | Tailscale %s | Caddy %s | Authentik %s | Postgres %s | Python %s\n' \
+        "$HEADSCALE_VERSION" "$TAILSCALE_VERSION" "$CADDY_VERSION" "$AUTHENTIK_VERSION" "$POSTGRES_VERSION" "$PYTHON_VERSION"
     printf 'Registered Sites  :\n'
     local found=false site_file slug
     for site_file in "$sites_dir"/*.env; do
@@ -908,7 +1407,7 @@ cmd_status() {
 cmd_backup() {
     require_initialized
     load_versions
-    local out_dir="$state_dir/backups"
+    local out_dir="$backups_dir"
     while (($# > 0)); do
         case $1 in
             --output) out_dir=${2:-}; shift 2 ;;
@@ -916,7 +1415,7 @@ cmd_backup() {
         esac
     done
     mkdir -p "$out_dir"
-    chmod 0700 "$out_dir"
+    chmod 0750 "$out_dir"
     local ts work_dir archive_path
     ts=$(date -u +%Y%m%dT%H%M%SZ)
     work_dir=$(mktemp -d "$out_dir/.hub-backup-$ts.XXXXXX")
@@ -935,11 +1434,81 @@ cmd_backup() {
             "docker.io/library/postgres:$POSTGRES_VERSION" \
             tar -C /src -czf /dst/headscale-data.tar.gz .
     fi
-    tar -C "$state_dir" --exclude='./backups' -czf "$work_dir/state.tar.gz" .
+    tar -C "$state_dir" --exclude='./backups' --exclude='./console/data/jobs' -czf "$work_dir/state.tar.gz" .
     tar -C "$work_dir" -czf "$archive_path" .
-    chmod 0600 "$archive_path"
+    if [[ $(id -u) -eq 0 ]]; then
+        chown root:10003 "$out_dir" "$archive_path"
+        chmod 0640 "$archive_path"
+    else
+        chmod 0600 "$archive_path"
+    fi
     rm -rf -- "$work_dir"
+    LAST_BACKUP_ARCHIVE="$archive_path"
     info "Hub backup written to $archive_path"
+}
+
+cmd_restore() {
+    require_initialized
+    load_versions
+    local archive="" no_safety_backup="false"
+    if (($# > 0)) && [[ $1 != --* ]]; then
+        archive=$1
+        shift
+    fi
+    while (($# > 0)); do
+        case $1 in
+            --no-safety-backup) no_safety_backup="true"; shift ;;
+            *) fail "Unknown option for restore: $1" ;;
+        esac
+    done
+    [[ -n $archive && -f $archive ]] || fail "Backup archive path is required and must exist."
+
+    local work_dir
+    work_dir=$(mktemp -d "$state_dir/.hub-restore.XXXXXX")
+    chmod 0700 "$work_dir"
+    # shellcheck disable=SC2064
+    trap "rm -rf -- '$work_dir'" RETURN
+
+    tar -xzf "$archive" -C "$work_dir"
+    [[ -f "$work_dir/state.tar.gz" ]] || fail "Invalid Hub backup archive: missing state.tar.gz"
+
+    if [[ $no_safety_backup != true ]]; then
+        info "Creating automatic pre-restore emergency snapshot..."
+        cmd_backup
+    fi
+
+    info "Stopping Authentik and Headscale services for consistent restore..."
+    run_compose stop authentik-worker authentik-server headscale hub-tailscale >/dev/null 2>&1 || true
+
+    info "Restoring Hub state directory (preserving backups and live job logs)..."
+    tar -xzf "$work_dir/state.tar.gz" -C "$state_dir"
+
+    if [[ -f "$work_dir/headscale-data.tar.gz" ]] && docker volume inspect oscar-hub_headscale_data >/dev/null 2>&1; then
+        info "Restoring Headscale state volume..."
+        docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
+            -v oscar-hub_headscale_data:/dst \
+            -v "$work_dir:/src:ro" \
+            "docker.io/library/postgres:$POSTGRES_VERSION" \
+            sh -ec 'rm -rf /dst/* /dst/.[!.]* /dst/..?* 2>/dev/null || true; tar -xzf /src/headscale-data.tar.gz -C /dst'
+    fi
+
+    if [[ -f "$work_dir/authentik.sql" ]]; then
+        info "Restoring Authentik PostgreSQL database..."
+        run_compose up --detach --wait authentik-postgres
+        run_compose exec -T authentik-postgres psql -v ON_ERROR_STOP=1 -U authentik -d authentik <"$work_dir/authentik.sql" >/dev/null
+    fi
+
+    load_versions
+    write_compose_env
+    render_all_site_caddyfiles
+    render_portal_html
+    sync_console_runtime_files
+
+    info "Restarting full Hub stack with healthchecks..."
+    run_compose up --build --detach --wait --remove-orphans
+    reload_caddy_if_running "false"
+    publish_host_status
+    info "Hub restore completed cleanly from $archive."
 }
 
 cmd_check_updates() {
@@ -967,39 +1536,103 @@ for name, pinned, repo in checks:
         latest = f"unreachable ({type(exc).__name__})"
     print(f"{name:<14} {pinned:<16} {latest:<16}")
 PY
-    printf '\nTo apply tested updates from this repository: git pull && sudo ./oscar-hub.sh upgrade\n'
+    printf '\nTo apply tested updates safely with breaking-change checks & auto-rollback:\n'
+    printf '  sudo ./oscar-hub.sh upgrade --pull\n'
 }
 
 cmd_upgrade() {
     require_initialized
     load_versions
-    local skip_backup="false" dry_run="false"
+    local skip_backup="false" dry_run="false" do_pull="false" allow_major_pg="false"
     while (($# > 0)); do
         case $1 in
+            --pull) do_pull="true"; shift ;;
             --skip-backup) skip_backup="true"; shift ;;
+            --allow-major-postgres) allow_major_pg="true"; shift ;;
             --dry-run) dry_run="true"; shift ;;
             *) fail "Unknown option for upgrade: $1" ;;
         esac
     done
 
+    local pre_versions_copy pre_commit=""
+    pre_versions_copy=$(mktemp "$state_dir/.pre-versions.XXXXXX")
+    cp -f -- "$versions_file" "$pre_versions_copy"
+    # shellcheck disable=SC2064
+    trap "rm -f -- '$pre_versions_copy'" RETURN
+
+    if [[ $do_pull == true && $dry_run != true ]]; then
+        command -v git >/dev/null 2>&1 || fail "git is required for upgrade --pull."
+        pre_commit=$(git -C "$repo_root" rev-parse HEAD)
+        if [[ -n $(git -C "$repo_root" status --porcelain --untracked-files=no) ]]; then
+            fail "Repository at $repo_root has uncommitted tracked changes; aborting --pull."
+        fi
+        info "Fetching latest tested ORNL Federation Hub release..."
+        git -C "$repo_root" fetch --prune origin
+        git -C "$repo_root" pull --ff-only
+        load_versions
+    fi
+
+    # Pre-flight breaking-change compatibility guard
+    local live_pg_major=""
+    if [[ $allow_major_pg != true && $dry_run != true ]]; then
+        live_pg_major=$(detect_live_postgres_major)
+    fi
+    info "Running pre-flight breaking-change compatibility checks..."
+    if ! python3 "$repo_root/console/compatibility.py" preflight "$pre_versions_copy" "$versions_file" "$live_pg_major"; then
+        if [[ -n $pre_commit ]]; then
+            git -C "$repo_root" reset --hard "$pre_commit" >/dev/null 2>&1 || true
+        fi
+        fail "Pre-flight breaking-change guard blocked this upgrade before modifying any running containers."
+    fi
+
     write_compose_env
     render_all_site_caddyfiles
     render_portal_html
+    sync_console_runtime_files
 
     if [[ $dry_run == true ]]; then
-        info "[dry-run] Would back up Hub state, pull pinned images (Headscale $HEADSCALE_VERSION, Tailscale $TAILSCALE_VERSION, Caddy $CADDY_VERSION, Authentik $AUTHENTIK_VERSION, Postgres $POSTGRES_VERSION), and recreate containers."
+        info "[dry-run] Pre-flight checks passed. Would back up Hub state, pull pinned images (Headscale $HEADSCALE_VERSION, Tailscale $TAILSCALE_VERSION, Caddy $CADDY_VERSION, Authentik $AUTHENTIK_VERSION, Postgres $POSTGRES_VERSION, Python $PYTHON_VERSION), build hub-console, and rolling-recreate containers."
         return 0
     fi
 
+    info "Validating Docker Compose configuration..."
+    run_compose config -q
+    if run_compose ps --status running --services 2>/dev/null | grep -Fxq caddy; then
+        info "Validating rendered Caddyfile syntax before container update..."
+        run_compose exec -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+    fi
+
+    LAST_BACKUP_ARCHIVE=""
     if [[ $skip_backup != true ]]; then
         cmd_backup
     fi
 
-    info "Pulling pinned images from versions.env..."
-    run_compose pull
+    info "Pulling pinned upstream images from versions.env..."
+    run_compose pull --ignore-buildable
+    info "Building unprivileged Hub Control Center (hub-console)..."
+    run_compose build hub-console
+
     info "Recreating Hub containers with healthchecks..."
-    run_compose up --detach --wait --remove-orphans
+    if ! run_compose up --detach --wait --remove-orphans; then
+        info "Container health verification failed during upgrade!"
+        if [[ -n $pre_commit ]]; then
+            info "Reverting repository checkout to $pre_commit..."
+            git -C "$repo_root" reset --hard "$pre_commit" >/dev/null 2>&1 || true
+        fi
+        if [[ -n $LAST_BACKUP_ARCHIVE && -f $LAST_BACKUP_ARCHIVE ]]; then
+            info "Automatically rolling back to pre-upgrade backup $LAST_BACKUP_ARCHIVE..."
+            cmd_restore "$LAST_BACKUP_ARCHIVE" --no-safety-backup
+            fail "Upgrade failed health verification and was automatically rolled back to pre-upgrade backup."
+        fi
+        fail "Upgrade failed health verification (no pre-upgrade backup available for automatic rollback)."
+    fi
+
     reload_caddy_if_running "false"
+    if [[ $(id -u) -eq 0 && -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        cmd_install_agent
+    else
+        publish_host_status
+    fi
     info "Hub upgrade completed cleanly."
     cmd_status
 }
@@ -1015,8 +1648,11 @@ case $subcommand in
     apply-acl) cmd_apply_acl "$@" ;;
     status) cmd_status "$@" ;;
     backup) cmd_backup "$@" ;;
+    restore) cmd_restore "$@" ;;
     check-updates) cmd_check_updates "$@" ;;
     upgrade) cmd_upgrade "$@" ;;
+    install-agent) cmd_install_agent "$@" ;;
+    agent-tick) cmd_agent_tick "$@" ;;
     -h|--help|"") usage ;;
     *) fail "Unknown command '$subcommand'. Run ./oscar-hub.sh --help for usage." ;;
 esac

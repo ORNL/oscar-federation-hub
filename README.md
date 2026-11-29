@@ -5,8 +5,9 @@ Turnkey, self-hosted **Zero-Trust Network Access (ZTNA)** and **Centralized SSO 
 Designed for non-IT administrators and periodic security patching, `oscar-federation-hub` replaces heavy Kubernetes/custom-gateway control planes with three widely audited, battle-tested open-source components managed by a single script (`oscar-hub.sh`):
 
 1. **[Headscale](https://github.com/juanfont/headscale) + Official [Tailscale](https://tailscale.com/) WireGuard Client** — Self-hosted WireGuard mesh VPN control plane with a built-in encrypted **DERP relay** over HTTPS (`443`) and strict **deny-by-default Hub-and-Spoke ACLs**. Field OSCAR servers dial outbound with zero inbound firewall ports and zero privileged containers (`TS_USERSPACE=true`, `read_only: true`, `cap_drop: ALL`), and sites are completely isolated from one another.
-2. **[Caddy](https://caddyserver.com/)** — Memory-safe Go reverse proxy providing automatic per-site Let's Encrypt HTTPS (**HTTP-01** — zero cloud DNS API keys stored on the Hub), zero-downtime `caddy reload`, an authenticated **Hub Portal (`https://<hub-domain>/`)**, and streaming-safe WebSocket/SSE proxying over WireGuard.
+2. **[Caddy](https://caddyserver.com/)** — Memory-safe Go reverse proxy providing automatic per-site Let's Encrypt HTTPS (**HTTP-01** — zero cloud DNS API keys stored on the Hub), zero-downtime `caddy reload`, and streaming-safe WebSocket/SSE proxying over WireGuard.
 3. **[Authentik](https://goauthentik.io/)** (`2026.8+`, zero Redis, zero Docker socket mount) — Central identity provider with a browser admin console (`https://auth.<hub-domain>/if/admin/`), pre-wired OSCAR RBAC groups (`oscar-admins`, `oscar-operators`, `oscar-viewers`), **1-tap single-use Passkey onboarding**, **domain-level forward-auth** enforcing instant revocation at Caddy, and shared **OIDC SSO**.
+4. **OSCAR Federation Hub Control Center (`https://<hub-domain>/`)** — Unprivileged (`UID 10003`, `read_only: true`, `cap_drop: ALL`, **zero Docker socket mount**) web UI paired with a strictly allowlisted host systemd agent (`oscar-hub-agent`). Operators and Viewers see a clean site launcher with live WireGuard online/offline badges; Hub Administrators (`oscar-admins`) manage **Sites & Tunnels**, **Users & Passkey Invites**, **Tested Security Updates (with Breaking-Change Protection)**, and **Atomic Backups & Restore** entirely in the browser with zero SSH required.
 
 ---
 
@@ -92,7 +93,26 @@ See **[docs/OSCAR_NODE_SETUP.md](docs/OSCAR_NODE_SETUP.md)** for wiring **Truste
 
 ---
 
-## Day-2 Administration & Security Patching
+## Day-2 Administration (Browser UI & CLI) & Breaking-Change Protection
+
+### Friendly Browser Management (`https://<hub-domain>/`)
+
+After Step 1 (`init`), administrators signed in with an `oscar-admins` or `authentik Admins` account can manage day-2 operations directly at **`https://<hub-domain>/`** (or jump there in one click from OSCAR Viewer's **Users & Access** page):
+
+- **Sites & Tunnels (`#sites`):** View live WireGuard online/offline status, click **+ Add OSCAR Site** to create a route and copy/download the single-use setup key + Linux/Windows command, rotate site keys, remove decommissioned sites, and reveal/copy Zero-Click SSO setup values (`X-Authentik-Username`, `X-Authentik-Groups`, shared secret).
+- **Users & Invites (`#users`):** Click **+ Invite User / Tester** to create/update an Authentik account, pick their OSCAR role (`Operator`, `Viewer`, `Administrator`), and immediately copy or open a ready-to-send **2-step Passkey + Video Guide #34 onboarding email**; see Passkey enrollment status; mint fresh 72-hour Passkey links; change roles; or **Suspend** (instantly terminating active Authentik sessions and blocking access at Caddy).
+- **Updates & Backups (`#updates`):** Inspect live 6-container health and RAM/disk footprint, run **Check for Updates**, apply tested ORNL Hub updates with live progress, download atomic `.tar.gz` backups, or run one-click backup restore.
+
+### Breaking-Change Safety Guard on Hub Updates
+
+Updating via the UI (**Apply Tested Hub Update**) or CLI (`sudo ./oscar-hub.sh upgrade --pull`) enforces four layers of breaking-change protection before modifying running containers:
+
+1. **Tested ORNL Pins Only:** Upgrades apply tested `versions.env` pins + matching Caddy/Blueprint templates from `ORNL/oscar-federation-hub`, never floating `:latest` tags. Upstream component advisories are shown separately as read-only intelligence.
+2. **PostgreSQL Major-Version Guard:** Inspects the live database `PG_VERSION` and **blocks** major-version jumps (e.g., PostgreSQL `16` -> `17`) that would break the data directory without a dump/restore migration.
+3. **Authentik Sequential-Minor & Downgrade Guard:** **Blocks** skipping an Authentik minor release (e.g., `2026.8` -> `2026.12` skipping `2026.10`) or in-place downgrades, because Authentik database migrations are sequential and one-way.
+4. **Config Validation + Atomic Backup + Automatic Rollback:** Validates `compose.yaml` and `Caddyfile` syntax before restart, automatically creates a verified atomic backup (`Authentik PostgreSQL dump + Headscale DB + state/`), and **automatically rolls back** the repo and restores the pre-upgrade backup if any container fails healthchecks.
+
+### Equivalent CLI Reference
 
 ```bash
 # Inspect Hub containers, connected WireGuard sites, URLs, and pinned versions
@@ -104,8 +124,11 @@ sudo ./oscar-hub.sh status
 # Create an atomic backup of Authentik PostgreSQL, Headscale DB, and state/
 sudo ./oscar-hub.sh backup
 
-# Apply tested security patches from versions.env (backs up automatically first)
-git pull && sudo ./oscar-hub.sh upgrade
+# Restore Authentik PostgreSQL, Headscale DB, and state/ from a backup archive
+sudo ./oscar-hub.sh restore state/backups/oscar-hub-backup-<timestamp>.tar.gz
+
+# Apply tested security patches with pre-flight guards, automatic backup, and auto-rollback
+sudo ./oscar-hub.sh upgrade --pull
 
 # Remove a decommissioned site (revokes WireGuard access & removes Caddy routes immediately)
 sudo ./oscar-hub.sh remove-site north-gate
