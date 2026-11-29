@@ -454,9 +454,11 @@ function renderUsers() {
             ? 'badge-neutral'
             : 'badge-warn';
 
+    const passkeyNames = Array.isArray(user.passkeyNames) ? user.passkeyNames.filter(Boolean) : [];
     const passkeyBadge = node('span', {
       className: `badge ${user.passkeyCount > 0 ? 'badge-ok' : 'badge-warn'}`,
       text: user.passkeyCount > 0 ? `Enrolled (${user.passkeyCount})` : 'Not set up yet',
+      attrs: passkeyNames.length > 0 ? { title: passkeyNames.join(', ') } : {},
     });
 
     const activeBadge = node('span', {

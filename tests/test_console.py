@@ -296,6 +296,74 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.assertIn(("DELETE", "/core/authenticated_sessions/sess-target/"), calls)
         self.assertNotIn(("DELETE", "/core/authenticated_sessions/sess-other-admin/"), calls)
 
+    def test_list_users_counts_nested_and_integer_webauthn_devices(self) -> None:
+        def fake_ak(method: str, path: str, payload=None):
+            if path.startswith("/core/users/"):
+                return {
+                    "results": [
+                        {
+                            "pk": 5,
+                            "username": "tyroneharris",
+                            "name": "Tyrone Harris",
+                            "email": "tyrone@example.org",
+                            "is_active": True,
+                            "is_superuser": True,
+                            "groups_obj": [{"name": "oscar-admins"}],
+                        },
+                        {
+                            "pk": 7,
+                            "username": "op1",
+                            "name": "Operator One",
+                            "email": "op1@example.org",
+                            "is_active": True,
+                            "is_superuser": False,
+                            "groups_obj": [{"name": "oscar-operators"}],
+                        },
+                        {
+                            "pk": 8,
+                            "username": "viewer1",
+                            "name": "Viewer One",
+                            "email": "v1@example.org",
+                            "is_active": True,
+                            "is_superuser": False,
+                            "groups_obj": [{"name": "oscar-viewers"}],
+                        },
+                    ]
+                }
+            if path.startswith("/authenticators/admin/webauthn/"):
+                return {
+                    "pagination": {"next": 0},
+                    "results": [
+                        {
+                            "pk": 1,
+                            "name": "Google Password Manager",
+                            "user": {"pk": 5, "username": "tyroneharris"},
+                        },
+                        {
+                            "pk": 2,
+                            "name": "YubiKey 5",
+                            "user": 5,
+                        },
+                        {
+                            "pk": 3,
+                            "name": "Touch ID",
+                            "user": {"pk": 7, "username": "op1"},
+                        },
+                    ],
+                }
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        self.cfg.authentik_request = fake_ak  # type: ignore[method-assign]
+        users = {u["username"]: u for u in self.cfg.list_users("tyroneharris")}
+        self.assertEqual(users["tyroneharris"]["passkeyCount"], 2)
+        self.assertEqual(
+            users["tyroneharris"]["passkeyNames"], ["Google Password Manager", "YubiKey 5"]
+        )
+        self.assertEqual(users["op1"]["passkeyCount"], 1)
+        self.assertEqual(users["op1"]["passkeyNames"], ["Touch ID"])
+        self.assertEqual(users["viewer1"]["passkeyCount"], 0)
+        self.assertEqual(users["viewer1"]["passkeyNames"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
