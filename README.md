@@ -141,9 +141,11 @@ sudo ./oscar-hub.sh remove-site north-gate
 - **Video Guide #35 — Deploy, Connect & Patch the Zero-Trust Federation Hub (`ORNL/oscar-video-guides`):** [`35-federation-hub-setup-site-connect-and-patching.mp4`](https://github.com/ORNL/oscar-video-guides/blob/main/videos/35-federation-hub-setup-site-connect-and-patching.mp4)
 - **Video Guide #21 — Onboard Authentik SSO Passkey Users & Instant Revocation (`ORNL/oscar-video-guides`):** [`21-federated-sso-passkey-onboarding-and-revocation.mp4`](https://github.com/ORNL/oscar-video-guides/blob/main/videos/21-federated-sso-passkey-onboarding-and-revocation.mp4)
 
-![Authenticated OSCAR Federation Hub Portal showing connected OSCAR sites, Practice Sandbox shortcuts, Authentik Admin Console, and pinned stack versions](docs/images/01-federation-hub-portal.png)
+![OSCAR Federation Hub Control Center — Sites & Tunnels showing live WireGuard online badges, Practice Sandbox shortcuts, + Add OSCAR Site, and Zero-Click SSO setup values](docs/images/01-federation-hub-portal.png)
 
-![Authentik Directory Users console showing centralized user accounts and New User / Revoke Sessions / Delete controls](docs/images/02-authentik-users-and-passkey-link.png)
+![OSCAR Federation Hub Control Center — Users & Invites showing the ready-to-send 2-step Passkey setup link and Sandbox Video #34 onboarding email modal](docs/images/02-hub-users-and-invite-modal.png)
+
+![OSCAR Federation Hub Control Center — Updates & Backups showing live 7-container health, Built-in Breaking-Change Protection, tested ORNL pin vs. upstream advisory table, and atomic backups with Download and Restore](docs/images/03-hub-updates-and-backups.png)
 
 ![OSCAR Users & Access Sign-In & SSO Policy showing OIDC SSO and Zero-Trust Tunnel SSO headers X-Authentik-Username and X-Authentik-Groups](docs/images/03-oscar-users-ztna-sso-policy.png)
 
