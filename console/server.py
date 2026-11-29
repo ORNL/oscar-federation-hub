@@ -132,6 +132,7 @@ class HubConfig:
         self.backups_dir = Path(os.environ.get("HUB_BACKUPS_DIR", "/state/backups"))
         self.console_dir = Path(os.environ.get("HUB_CONSOLE_DIR", "/state/console"))
         self.jobs_dir = self.console_dir / "jobs"
+        self.queue_dir = self.console_dir / "queue"
         self.secrets_dir = Path(os.environ.get("HUB_SECRETS_DIR", "/run/hub-secrets"))
         self.authentik_api_base = os.environ.get(
             "AUTHENTIK_API_BASE", "http://authentik-server:9000/api/v3"
@@ -287,8 +288,9 @@ class HubConfig:
             "result": {},
         }
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.queue_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.jobs_dir / f"{job_id}.result.json", initial_result)
-        atomic_write_json(self.jobs_dir / f"{job_id}.request.json", request_payload)
+        atomic_write_json(self.queue_dir / f"{job_id}.request.json", request_payload)
         return initial_result
 
     def authentik_request(
@@ -432,6 +434,13 @@ class HubConfig:
             "mailtoUrl": mailto,
         }
 
+    def _normalize_public_auth_url(self, raw_link: str) -> str:
+        """Rewrite internal Authentik Docker hostnames (e.g. http://authentik-server:9000/...) to public https://auth.<hub_domain>/..."""
+        parsed = urllib.parse.urlsplit(raw_link.strip())
+        path = parsed.path if parsed.path.startswith("/") else f"/{parsed.path}"
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"https://auth.{self.hub_domain()}{path}{query}"
+
     def invite_user(self, payload: dict[str, Any]) -> dict[str, Any]:
         username = str(payload.get("username") or "").strip().lower()
         email = str(payload.get("email") or "").strip()
@@ -500,8 +509,7 @@ class HubConfig:
         link = str(rec.get("link") or "")
         if not link:
             raise RuntimeError("Authentik did not return a recovery link.")
-        if link.startswith("/"):
-            link = f"https://auth.{self.hub_domain()}{link}"
+        link = self._normalize_public_auth_url(link)
 
         pkg = self.build_onboarding_package(
             username=username,
@@ -544,8 +552,7 @@ class HubConfig:
         link = str(rec.get("link") or "")
         if not link:
             raise RuntimeError("Authentik did not return a recovery link.")
-        if link.startswith("/"):
-            link = f"https://auth.{self.hub_domain()}{link}"
+        link = self._normalize_public_auth_url(link)
 
         pkg = self.build_onboarding_package(
             username=uname,

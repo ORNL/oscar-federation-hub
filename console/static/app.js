@@ -283,13 +283,6 @@ function renderSites() {
         : 'Tunnel Offline',
     });
 
-    const metaLines = [
-      node('div', { className: 'site-meta', text: site.hostname }),
-    ];
-    if (site.withTrustedHeaders) {
-      metaLines.push(node('span', { className: 'badge badge-info', text: 'Zero-Click SSO' }));
-    }
-
     const actions = node('div', { className: 'site-actions' }, [
       node('a', {
         className: 'btn btn-primary btn-sm',
@@ -310,8 +303,14 @@ function renderSites() {
 
     const cardChildren = [
       node('div', { className: 'site-card-top' }, [
-        node('div', {}, [node('h3', { text: site.displayName }), ...metaLines]),
+        node('h3', { text: site.displayName }),
         statusBadge,
+      ]),
+      node('div', { className: 'site-meta-row' }, [
+        node('div', { className: 'site-meta', text: site.hostname }),
+        ...(site.withTrustedHeaders
+          ? [node('span', { className: 'badge badge-info', text: 'Zero-Click SSO' })]
+          : []),
       ]),
       actions,
     ];

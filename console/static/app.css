@@ -416,11 +416,19 @@ summary:focus-visible {
   font-size: 1.1rem;
 }
 
+.site-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
 .site-meta {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.82rem;
+  font-size: 0.84rem;
   color: var(--muted);
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .site-actions {
@@ -709,7 +717,7 @@ summary:focus-visible {
   margin: 0.25rem 0 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.84rem;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .secret-reveal-row {
