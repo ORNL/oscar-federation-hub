@@ -663,6 +663,7 @@ EOF
 
     systemctl daemon-reload
     systemctl enable --now oscar-hub-agent.path >/dev/null 2>&1 || true
+    systemctl restart oscar-hub-agent.path >/dev/null 2>&1 || true
     systemctl enable --now oscar-hub-agent.timer >/dev/null 2>&1 || true
     OSCAR_HUB_IN_AGENT=1 publish_host_status
     info "Installed and activated oscar-hub-agent (.path + .timer)."
