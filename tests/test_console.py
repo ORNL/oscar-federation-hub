@@ -213,8 +213,9 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             c, _, _ = self._req("GET", admin_path, headers=op_headers)
             self.assertEqual(c, 403, f"Expected 403 on {admin_path} for operator")
 
-        c, _, _ = self._req("POST", "/api/hub/admin/sso-secrets", headers=op_headers, body={})
+        c, _, hdrs = self._req("POST", "/api/hub/admin/sso-secrets", headers=op_headers, body={})
         self.assertEqual(c, 403)
+        self.assertEqual(hdrs.get("Connection"), "close")
 
     def test_csrf_missing_header_or_origin_mismatch_blocked(self) -> None:
         code, _, _ = self._req(
