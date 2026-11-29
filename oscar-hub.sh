@@ -156,6 +156,57 @@ EOF
     chmod 0600 "$compose_env_file"
 }
 
+render_site_caddyfile() {
+    local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true}
+    local hub_domain esc_slug esc_display esc_domain esc_regex_domain secret_header_line=""
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+
+    if [[ $with_trusted_headers == true ]]; then
+        # shellcheck disable=SC2016
+        secret_header_line='					header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
+    fi
+
+    esc_slug=$(escape_sed_replacement "$site_slug")
+    esc_display=$(escape_sed_replacement "$display_name")
+    esc_domain=$(escape_sed_replacement "$hub_domain")
+    esc_regex_domain=$(escape_sed_replacement "$(printf '%s' "$hub_domain" | sed -e 's/\./\\./g')")
+
+    awk -v shl="$secret_header_line" '{
+        if ($0 == "__TRUSTED_SECRET_HEADER_LINE__") {
+            if (length(shl) > 0) print shl
+        } else {
+            print $0
+        }
+    }' "$repo_root/templates/caddy-site.caddy.tmpl" \
+        | sed \
+            -e "s/__SITE_SLUG__/$esc_slug/g" \
+            -e "s/__SITE_DISPLAY_NAME__/$esc_display/g" \
+            -e "s/__HUB_DOMAIN__/$esc_domain/g" \
+            -e "s/__HUB_DOMAIN_ESCAPED__/$esc_regex_domain/g" >"$caddy_sites_dir/$site_slug.caddy"
+    chmod 0644 "$caddy_sites_dir/$site_slug.caddy"
+}
+
+render_all_site_caddyfiles() {
+    local hub_domain admin_email esc_domain esc_email site_file slug display trusted
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
+    esc_domain=$(escape_sed_replacement "$hub_domain")
+    esc_email=$(escape_sed_replacement "$admin_email")
+    sed \
+        -e "s/__HUB_DOMAIN__/$esc_domain/g" \
+        -e "s/__ADMIN_EMAIL__/$esc_email/g" \
+        "$repo_root/templates/Caddyfile.tmpl" >"$caddy_dir/Caddyfile"
+    chmod 0644 "$caddy_dir/Caddyfile"
+    for site_file in "$sites_dir"/*.env; do
+        [[ -f $site_file ]] || continue
+        slug=$(read_kv "$site_file" SITE_SLUG)
+        display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
+        trusted=$(read_kv "$site_file" WITH_TRUSTED_HEADERS)
+        [[ -n $slug ]] || continue
+        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}"
+    done
+}
+
 render_portal_html() {
     local hub_domain cards_html="" found=false site_file slug display esc_display
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
@@ -438,14 +489,9 @@ EOF
         "$repo_root/blueprints/oscar-federation.yaml.tmpl" >"$rendered_dir/oscar-federation.yaml"
     chmod 0644 "$rendered_dir/oscar-federation.yaml"
 
-    # 3. Render Caddyfile & Hub Portal HTML
-    sed \
-        -e "s/__HUB_DOMAIN__/$esc_domain/g" \
-        -e "s/__ADMIN_EMAIL__/$esc_email/g" \
-        "$repo_root/templates/Caddyfile.tmpl" >"$caddy_dir/Caddyfile"
-    chmod 0644 "$caddy_dir/Caddyfile"
-
+    # 3. Render Caddyfile, registered site routes & Hub Portal HTML
     write_compose_env
+    render_all_site_caddyfiles
     render_portal_html
 
     if [[ $dry_run == true ]]; then
@@ -523,7 +569,7 @@ cmd_add_site() {
             --display-name) display_name=${2:-}; shift 2 ;;
             --with-trusted-headers) with_trusted_headers="true"; shift ;;
             --no-trusted-headers) with_trusted_headers="false"; shift ;;
-            --no-mint-key|--no-mint-token) no_mint_key="true"; shift ;;
+            --no-mint-key|--no-mint-token|--no-key) no_mint_key="true"; shift ;;
             --expire-in) expire_in=${2:-}; shift 2 ;;
             --dry-run) dry_run="true"; shift ;;
             *) fail "Unknown option for add-site: $1" ;;
@@ -536,13 +582,8 @@ cmd_add_site() {
     [[ -n $display_name ]] || display_name="OSCAR Site ($site_slug)"
     [[ $display_name != *\"* && $display_name != *$'\n'* ]] || fail "Display name cannot contain quotes or newlines."
 
-    local hub_domain esc_slug esc_display esc_domain esc_regex_domain secret_header_line=""
+    local hub_domain
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-
-    if [[ $with_trusted_headers == true ]]; then
-        # shellcheck disable=SC2016
-        secret_header_line='				header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
-    fi
 
     cat >"$sites_dir/$site_slug.env" <<EOF
 SITE_SLUG=$site_slug
@@ -551,24 +592,7 @@ WITH_TRUSTED_HEADERS=$with_trusted_headers
 EOF
     chmod 0600 "$sites_dir/$site_slug.env"
 
-    esc_slug=$(escape_sed_replacement "$site_slug")
-    esc_display=$(escape_sed_replacement "$display_name")
-    esc_domain=$(escape_sed_replacement "$hub_domain")
-    esc_regex_domain=$(escape_sed_replacement "$(printf '%s' "$hub_domain" | sed -e 's/\./\\./g')")
-
-    awk -v shl="$secret_header_line" '{
-        if ($0 == "__TRUSTED_SECRET_HEADER_LINE__") {
-            if (length(shl) > 0) print shl
-        } else {
-            print $0
-        }
-    }' "$repo_root/templates/caddy-site.caddy.tmpl" \
-        | sed \
-            -e "s/__SITE_SLUG__/$esc_slug/g" \
-            -e "s/__SITE_DISPLAY_NAME__/$esc_display/g" \
-            -e "s/__HUB_DOMAIN__/$esc_domain/g" \
-            -e "s/__HUB_DOMAIN_ESCAPED__/$esc_regex_domain/g" >"$caddy_sites_dir/$site_slug.caddy"
-    chmod 0644 "$caddy_sites_dir/$site_slug.caddy"
+    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers"
 
     render_portal_html
     reload_caddy_if_running "$dry_run"
@@ -944,6 +968,7 @@ cmd_upgrade() {
     done
 
     write_compose_env
+    render_all_site_caddyfiles
     render_portal_html
 
     if [[ $dry_run == true ]]; then
