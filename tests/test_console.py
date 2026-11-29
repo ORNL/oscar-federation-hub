@@ -263,6 +263,33 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         html = data["raw"].decode("utf-8")
         self.assertNotIn("onclick=", html.lower())
 
+    def test_suspend_only_revokes_target_user_sessions(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_ak(method: str, path: str, payload=None):
+            calls.append((method, path))
+            if method == "GET" and path == "/core/users/20/":
+                return {"pk": 20, "username": "j.rivera"}
+            if method == "PATCH" and path == "/core/users/20/":
+                return {"pk": 20, "is_active": False}
+            if method == "GET" and path.startswith("/core/authenticated_sessions/"):
+                self.assertIn("user__username=j.rivera", path)
+                return {
+                    "results": [
+                        {"uuid": "sess-target", "user": 20},
+                        {"uuid": "sess-other-admin", "user": 1},
+                    ]
+                }
+            if method == "DELETE":
+                return {}
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        self.cfg.authentik_request = fake_ak  # type: ignore[method-assign]
+        res = self.cfg.set_user_active(20, False, "akadmin")
+        self.assertEqual(res["revokedSessions"], 1)
+        self.assertIn(("DELETE", "/core/authenticated_sessions/sess-target/"), calls)
+        self.assertNotIn(("DELETE", "/core/authenticated_sessions/sess-other-admin/"), calls)
+
 
 if __name__ == "__main__":
     unittest.main()
