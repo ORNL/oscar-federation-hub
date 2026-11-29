@@ -77,7 +77,7 @@ services:
           sleep 0.5
         done
         NEEDS_LOGIN=0
-        if [ "$$HAD_STATE" -eq 0 ] || tailscale --socket=/tmp/tunnel/tailscaled.sock status --json 2>/dev/null | grep -q '"BackendState":"NeedsLogin"'; then
+        if [ "$$HAD_STATE" -eq 0 ] || tailscale --socket=/tmp/tunnel/tailscaled.sock status --json 2>/dev/null | grep -Eq '"BackendState"[[:space:]]*:[[:space:]]*"NeedsLogin"'; then
           NEEDS_LOGIN=1
         fi
         if [ "$$NEEDS_LOGIN" -eq 1 ] && [ -s /run/secrets/hub_tailscale_auth_key ]; then
@@ -97,7 +97,7 @@ services:
         fi
         wait "$$TS_PID"
     healthcheck:
-      test: ["CMD-SHELL", "tailscale --socket=/tmp/tunnel/tailscaled.sock status --json 2>/dev/null | grep -q '\"BackendState\":\"Running\"'"]
+      test: ["CMD-SHELL", "tailscale --socket=/tmp/tunnel/tailscaled.sock status --json 2>/dev/null | grep -Eq '\"BackendState\"[[:space:]]*:[[:space:]]*\"Running\"'"]
       start_period: 25s
       interval: 20s
       timeout: 5s
