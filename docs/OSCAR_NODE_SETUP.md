@@ -75,6 +75,8 @@ Caddy verifies every browser session against Authentik's embedded forward-auth o
 
 > **Security Note:** Caddy strips any client-supplied `X-Authentik-*` and `X-Oscar-Tunnel-Secret` headers before running Authentik forward-auth, and OSCAR ignores identity headers unless `X-Oscar-Tunnel-Secret` matches in constant time — preventing header spoofing on both the public edge and the local LAN.
 
+![OSCAR Users & Access Sign-In & SSO Policy showing OIDC SSO and Zero-Trust Tunnel SSO headers X-Authentik-Username and X-Authentik-Groups](images/03-oscar-users-ztna-sso-policy.png)
+
 #### Optional Companion: Interactive Authentik OIDC SSO
 
 You may also configure OSCAR's interactive **Sign in with Organization SSO** button on `/login` using the pre-wired Blueprint provider:
@@ -114,6 +116,10 @@ To create an account and print a ready-to-send 2-step onboarding email (Step 1: 
 sudo ./oscar-hub.sh invite-user j.rivera \
   --email j.rivera@example.org \
   --name "Jordan Rivera" \
-  --group oscar-operators \
+  --role operator \
   --site north-gate
 ```
+
+![Authenticated OSCAR Federation Hub Portal showing connected sites and Practice Sandbox shortcuts](images/01-federation-hub-portal.png)
+
+![Authentik Directory Users console showing centralized user management and instant revocation](images/02-authentik-users-and-passkey-link.png)

@@ -524,6 +524,21 @@ EOF
 
         info "Starting unprivileged Hub WireGuard gateway (hub-tailscale)..."
         run_compose up --detach --wait hub-tailscale
+
+        # Configure Authentik System Settings base_url so recovery links & admin UI have zero base-URL warnings
+        local ak_tok
+        ak_tok=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
+        python3 - "$domain" "$ak_tok" <<'PY' >/dev/null 2>&1 || true
+import json, sys, urllib.request
+dom, tok = sys.argv[1:3]
+req = urllib.request.Request(
+    f"https://auth.{dom}/api/v3/admin/settings/",
+    data=json.dumps({"base_url": f"https://auth.{dom}"}).encode("utf-8"),
+    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"},
+    method="PATCH",
+)
+urllib.request.urlopen(req, timeout=10).read()
+PY
     fi
 
     cat <<EOF
