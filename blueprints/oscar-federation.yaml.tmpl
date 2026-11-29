@@ -136,6 +136,11 @@ entries:
     attrs:
       name: authentik Embedded Outpost
       type: proxy
+      config:
+        authentik_host: "https://auth.__HUB_DOMAIN__"
+        authentik_host_browser: "https://auth.__HUB_DOMAIN__"
+        log_level: info
+        refresh_interval: "minutes=5"
       providers:
         - !KeyOf provider-oscar-edge-proxy
 

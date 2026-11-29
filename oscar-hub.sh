@@ -677,6 +677,15 @@ cmd_invite_user() {
         case $1 in
             --email) email=${2:-}; shift 2 ;;
             --group) group=${2:-}; shift 2 ;;
+            --role)
+                case "${2:-}" in
+                    admin|oscar-admins) group="oscar-admins" ;;
+                    operator|oscar-operators) group="oscar-operators" ;;
+                    viewer|oscar-viewers) group="oscar-viewers" ;;
+                    *) fail "Invalid --role '${2:-}' (use admin, operator, or viewer)." ;;
+                esac
+                shift 2
+                ;;
             --name) display_name=${2:-}; shift 2 ;;
             --site) site_slug=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]'); shift 2 ;;
             --dry-run) dry_run="true"; shift ;;
