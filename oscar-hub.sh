@@ -30,6 +30,7 @@ ts_state_dir="$state_dir/tailscale-state"
 console_dir="$state_dir/console"
 console_data_dir="$console_dir/data"
 console_jobs_dir="$console_data_dir/jobs"
+console_queue_dir="$console_data_dir/queue"
 console_meta_dir="$console_dir/meta"
 console_secrets_dir="$console_dir/secrets"
 config_file="$state_dir/hub.env"
@@ -134,7 +135,7 @@ run_compose() {
 }
 
 sync_console_runtime_files() {
-    mkdir -p "$console_data_dir" "$console_jobs_dir" "$console_meta_dir/sites" "$console_secrets_dir" "$backups_dir"
+    mkdir -p "$console_data_dir" "$console_jobs_dir" "$console_queue_dir" "$console_meta_dir/sites" "$console_secrets_dir" "$backups_dir"
 
     if [[ -f $config_file ]]; then
         cp -f -- "$config_file" "$console_meta_dir/hub.env"
@@ -163,7 +164,7 @@ sync_console_runtime_files() {
     done
 
     chmod 0750 "$console_dir" "$console_meta_dir" "$console_meta_dir/sites" "$console_data_dir"
-    chmod 0770 "$console_jobs_dir"
+    chmod 0770 "$console_jobs_dir" "$console_queue_dir"
     chmod 0700 "$console_secrets_dir"
     chmod 0600 "$console_secrets_dir"/*.txt 2>/dev/null || true
     chmod 0600 "$console_meta_dir/hub.env" 2>/dev/null || true
@@ -639,7 +640,8 @@ EOF
 Description=Watch OSCAR Federation Hub UI Operation Queue
 
 [Path]
-DirectoryNotEmpty=$console_jobs_dir
+DirectoryNotEmpty=$console_queue_dir
+PathChanged=$console_queue_dir
 Unit=oscar-hub-agent.service
 
 [Install]
@@ -669,7 +671,7 @@ EOF
 cmd_agent_tick() {
     require_initialized
     load_versions
-    mkdir -p "$console_dir" "$console_data_dir" "$console_jobs_dir"
+    mkdir -p "$console_dir" "$console_data_dir" "$console_jobs_dir" "$console_queue_dir"
 
     exec 9>"$console_dir/.agent.lock"
     if ! flock -n 9; then
@@ -704,7 +706,7 @@ for p in jobs_dir.glob("*.result.json"):
 PY
 
     local req_file
-    for req_file in "$console_jobs_dir"/*.request.json; do
+    for req_file in "$console_queue_dir"/*.request.json "$console_jobs_dir"/*.request.json; do
         [[ -f $req_file ]] || continue
         local processing="$req_file.processing.$$"
         mv -f -- "$req_file" "$processing" 2>/dev/null || continue

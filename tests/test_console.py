@@ -234,7 +234,13 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             body={"slug": "east-gate", "displayName": "East Gate", "expireIn": "24h"},
         )
         self.assertEqual(code, 202)
-        self.assertTrue((self.console_dir / "jobs" / f"{job['jobId']}.request.json").is_file())
+        self.assertTrue((self.console_dir / "queue" / f"{job['jobId']}.request.json").is_file())
+        self.assertEqual(
+            self.cfg._normalize_public_auth_url(
+                "http://authentik-server:9000/if/flow/oscar-passkey-onboarding/?flow_token=abc"
+            ),
+            "https://auth.hub.example.org/if/flow/oscar-passkey-onboarding/?flow_token=abc",
+        )
 
         # Invalid slug rejected
         bad_code, _, _ = self._req(
