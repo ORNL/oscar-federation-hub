@@ -768,6 +768,10 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
             self._send_security_headers(is_api=True)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            if int(status) >= 400:
+                # Never leave an unread POST/DELETE body on a pooled HTTP/1.1 keep-alive socket.
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
