@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OSCAR Federation Hub — __HUB_DOMAIN__</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
+    header { background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%); border-bottom: 1px solid #334155; padding: 28px 24px; }
+    .wrap { max-width: 1040px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 1.65rem; color: #f8fafc; }
+    .sub { margin: 0; color: #94a3b8; font-size: 0.95rem; }
+    .bar { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 18px; }
+    a.btn { display: inline-flex; align-items: center; gap: 6px; padding: 10px 16px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 0.9rem; }
+    a.btn-primary { background: #2563eb; color: #ffffff; }
+    a.btn-primary:hover { background: #1d4ed8; }
+    a.btn-secondary { background: #1e293b; color: #e2e8f0; border: 1px solid #475569; }
+    a.btn-secondary:hover { background: #334155; }
+    a.btn-sandbox { background: #b45309; color: #ffffff; }
+    a.btn-sandbox:hover { background: #92400e; }
+    main { padding: 28px 24px 48px; }
+    h2 { font-size: 1.15rem; margin: 0 0 14px; color: #f1f5f9; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; margin-bottom: 32px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+    .card h3 { margin: 0; font-size: 1.08rem; color: #f8fafc; }
+    .slug { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; color: #94a3b8; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 6px; }
+    .meta-card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; }
+    .versions { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin: 12px 0 16px; }
+    .vpill { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; font-size: 0.85rem; }
+    .vpill strong { display: block; color: #94a3b8; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 2px; }
+    code { background: #0f172a; border: 1px solid #334155; padding: 2px 6px; border-radius: 5px; font-size: 0.85rem; }
+    .empty { background: #1e293b; border: 1px dashed #475569; border-radius: 12px; padding: 24px; color: #94a3b8; margin-bottom: 32px; }
+    footer { color: #64748b; font-size: 0.82rem; margin-top: 24px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <h1>OSCAR Federation Hub</h1>
+      <p class="sub">Zero-Trust Remote Access Portal for <strong>__HUB_DOMAIN__</strong> — Headscale WireGuard Mesh + Caddy HTTPS + Authentik SSO</p>
+      <div class="bar">
+        <a class="btn btn-primary" href="https://auth.__HUB_DOMAIN__/if/user/">My Account &amp; Passkeys</a>
+        <a class="btn btn-secondary" href="https://auth.__HUB_DOMAIN__/if/admin/">Manage Users &amp; Groups (Authentik Admin)</a>
+        <a class="btn btn-secondary" href="/outpost.goauthentik.io/sign_out">Sign Out</a>
+      </div>
+    </div>
+  </header>
+  <main>
+    <div class="wrap">
+      <h2>Connected OSCAR Sites</h2>
+__SITE_CARDS_HTML__
+      <div class="meta-card">
+        <h2>Hub Security Stack &amp; Maintenance</h2>
+        <div class="versions">
+          <div class="vpill"><strong>Headscale</strong>__HEADSCALE_VERSION__</div>
+          <div class="vpill"><strong>Tailscale</strong>__TAILSCALE_VERSION__</div>
+          <div class="vpill"><strong>Caddy</strong>__CADDY_VERSION__</div>
+          <div class="vpill"><strong>Authentik</strong>__AUTHENTIK_VERSION__</div>
+          <div class="vpill"><strong>PostgreSQL</strong>__POSTGRES_VERSION__</div>
+        </div>
+        <p class="sub">
+          To check for upstream security patches on the Hub server, run <code>sudo ./oscar-hub.sh check-updates</code>.
+          To apply pinned security updates with automatic pre-upgrade backup and health verification, run <code>git pull &amp;&amp; sudo ./oscar-hub.sh upgrade</code>.
+        </p>
+      </div>
+      <footer>OSCAR Federation Hub &mdash; Local offline Passkeys on each site remain active independently if WAN connectivity is lost.</footer>
+    </div>
+  </main>
+</body>
+</html>

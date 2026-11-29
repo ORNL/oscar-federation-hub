@@ -1,0 +1,92 @@
+# Managed by oscar-hub.sh — OSCAR site "__SITE_SLUG__" (__SITE_DISPLAY_NAME__)
+# Live Console:     https://__SITE_SLUG__.__HUB_DOMAIN__
+# Practice Sandbox: https://__SITE_SLUG__-sandbox.__HUB_DOMAIN__
+
+__SITE_SLUG__.__HUB_DOMAIN__ {
+	import oscar_security_headers
+
+	@hub_cors_origin header_regexp hub_origin Origin ^https://[a-z0-9-]+\.__HUB_DOMAIN_ESCAPED__$
+	@hub_cors_preflight {
+		method OPTIONS
+		header_regexp hub_origin Origin ^https://[a-z0-9-]+\.__HUB_DOMAIN_ESCAPED__$
+	}
+	@federation_bearer {
+		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
+		header_regexp fed_auth Authorization ^Bearer\s+oscar_fed_
+	}
+
+	route {
+		import oscar_strip_spoofed_identity
+
+		# Allow cross-site browser CORS preflight within *.__HUB_DOMAIN__ for Multi-Node Federation
+		handle @hub_cors_preflight {
+			header Access-Control-Allow-Origin "{http.request.header.Origin}"
+			header Access-Control-Allow-Credentials "true"
+			header Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"
+			header Access-Control-Allow-Headers "Authorization, Content-Type, Accept, Origin, If-None-Match, X-OSCAR-HLS-Viewer, X-Requested-With"
+			header Access-Control-Expose-Headers "ETag, Content-Disposition"
+			header Access-Control-Max-Age "1800"
+			header Vary "Origin"
+			respond "" 204
+		}
+
+		# Machine-to-machine Multi-Node Federation (oscar_fed_* Bearer tokens).
+		# Explicitly strips Trusted Tunnel SSO headers so only OSCAR's constant-time
+		# FederationTokenRecord verifier can authorize these API requests.
+		handle @federation_bearer {
+			header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
+			header @hub_cors_origin Access-Control-Allow-Credentials "true"
+			header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
+			header @hub_cors_origin Vary "Origin"
+			reverse_proxy https://oscar-__SITE_SLUG__.oscar.internal:443 {
+				flush_interval -1
+				header_up Host {http.request.host}
+				header_up X-Forwarded-Proto https
+				header_up -X-Authentik-*
+				header_up -X-Oscar-Tunnel-Secret
+				transport http {
+					network_proxy url socks5://hub-tailscale:1055
+					tls_insecure_skip_verify
+					dial_timeout 10s
+				}
+			}
+		}
+
+		# All human browser & OSCAR Viewer traffic: enforce Authentik Zero-Trust Forward-Auth
+		handle {
+			import oscar_authentik_forward_auth
+			header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
+			header @hub_cors_origin Access-Control-Allow-Credentials "true"
+			header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
+			header @hub_cors_origin Vary "Origin"
+			reverse_proxy https://oscar-__SITE_SLUG__.oscar.internal:443 {
+				flush_interval -1
+				header_up Host {http.request.host}
+				header_up X-Forwarded-Proto https
+__TRUSTED_SECRET_HEADER_LINE__
+				transport http {
+					network_proxy url socks5://hub-tailscale:1055
+					tls_insecure_skip_verify
+					dial_timeout 10s
+				}
+			}
+		}
+	}
+}
+
+__SITE_SLUG__-sandbox.__HUB_DOMAIN__ {
+	import oscar_security_headers
+	route {
+		import oscar_authentik_forward_auth
+		reverse_proxy http://oscar-__SITE_SLUG__.oscar.internal:18444 {
+			flush_interval -1
+			header_up Host {http.request.host}
+			header_up X-Forwarded-Proto https
+__TRUSTED_SECRET_HEADER_LINE__
+			transport http {
+				network_proxy url socks5://hub-tailscale:1055
+				dial_timeout 10s
+			}
+		}
+	}
+}
