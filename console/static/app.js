@@ -19,6 +19,7 @@ const state = {
   activeJobHasSecret: false,
   pendingConfirm: null,
   editingRoleUser: null,
+  lastBulkResults: [],
 };
 
 const el = (id) => document.getElementById(id);
@@ -336,16 +337,19 @@ function renderSites() {
     grid.appendChild(node('article', { className: 'site-card' }, cardChildren));
   }
 
-  // Keep Invite modal default site dropdown synchronized
-  const siteSelect = el('invite-site');
-  clear(siteSelect);
-  for (const site of sites) {
-    siteSelect.appendChild(
-      node('option', {
-        text: `${site.displayName} (${site.slug})`,
-        attrs: { value: site.slug },
-      })
-    );
+  // Keep Invite & Bulk Invite modal default site dropdowns synchronized
+  for (const selectId of ['invite-site', 'bulk-site']) {
+    const siteSelect = el(selectId);
+    if (!siteSelect) continue;
+    clear(siteSelect);
+    for (const site of sites) {
+      siteSelect.appendChild(
+        node('option', {
+          text: `${site.displayName} (${site.slug})`,
+          attrs: { value: site.slug },
+        })
+      );
+    }
   }
   if (!sites.length) {
     siteSelect.appendChild(node('option', { text: 'Hub Portal (no site yet)', attrs: { value: '' } }));
@@ -1142,6 +1146,361 @@ function wireEvents() {
     for (const f of form.querySelectorAll('[aria-invalid]')) f.removeAttribute('aria-invalid');
     el('invite-form-error').hidden = true;
     el('dialog-invite-user').showModal();
+  });
+
+  // Bulk Invite (CSV / Excel Paste) Modal
+  const splitDelimitedLine = (line, delim) => {
+    const cells = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (line[i + 1] === '"') {
+            cur += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === delim) {
+        cells.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
+
+  const normalizeRoleValue = (rawRole, fallbackRole) => {
+    const r = String(rawRole || '').trim().toLowerCase();
+    if (!r) return fallbackRole;
+    if (r === 'admin' || r === 'administrator' || r === 'oscar-admins') return 'admin';
+    if (r === 'operator' || r === 'oscar-operators') return 'operator';
+    if (r === 'viewer' || r === 'read-only' || r === 'readonly' || r === 'oscar-viewers') return 'viewer';
+    return r;
+  };
+
+  const parseBulkRosterText = (rawText, defaultRole) => {
+    const clean = String(rawText || '').replace(/^\uFEFF/, '');
+    const lines = clean
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'));
+    if (!lines.length) return [];
+
+    const firstLine = lines[0];
+    const delim = firstLine.includes('\t')
+      ? '\t'
+      : firstLine.includes(';') && !firstLine.includes(',')
+        ? ';'
+        : ',';
+
+    let startIdx = 0;
+    let colMap = null;
+    const hdrCells = splitDelimitedLine(firstLine, delim).map((c) => c.toLowerCase().replace(/[^a-z]/g, ''));
+    if (hdrCells.includes('username') || hdrCells.includes('email') || hdrCells.includes('user')) {
+      startIdx = 1;
+      colMap = {
+        username: hdrCells.findIndex((c) => c === 'username' || c === 'user' || c === 'login'),
+        email: hdrCells.findIndex((c) => c === 'email' || c === 'emailaddress' || c === 'mail'),
+        name: hdrCells.findIndex((c) => c === 'name' || c === 'fullname' || c === 'displayname'),
+        role: hdrCells.findIndex((c) => c === 'role' || c === 'group' || c === 'oscarrole'),
+      };
+    }
+
+    const parsed = [];
+    for (let i = startIdx; i < lines.length; i += 1) {
+      const cells = splitDelimitedLine(lines[i], delim);
+      if (cells.every((c) => !c)) continue;
+      let username = '';
+      let email = '';
+      let name = '';
+      let role = '';
+      if (colMap) {
+        username = colMap.username >= 0 ? cells[colMap.username] || '' : '';
+        email = colMap.email >= 0 ? cells[colMap.email] || '' : '';
+        name = colMap.name >= 0 ? cells[colMap.name] || '' : '';
+        role = colMap.role >= 0 ? cells[colMap.role] || '' : '';
+      } else {
+        username = cells[0] || '';
+        const c1 = cells[1] || '';
+        const c2 = cells[2] || '';
+        const c3 = cells[3] || '';
+        // Support both (username, email, name, role) and (username, role, name, email)
+        if (!c1.includes('@') && ['admin', 'administrator', 'operator', 'viewer'].includes(c1.toLowerCase()) && c3.includes('@')) {
+          role = c1;
+          name = c2;
+          email = c3;
+        } else {
+          email = c1;
+          name = c2;
+          role = c3;
+        }
+      }
+      parsed.push({
+        username: username.trim().toLowerCase(),
+        email: email.trim(),
+        name: name.trim(),
+        role: normalizeRoleValue(role, defaultRole),
+      });
+    }
+    return parsed;
+  };
+
+  const csvEscapeSafe = (value) => {
+    let s = String(value ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) {
+      s = `'${s}`;
+    }
+    if (/[",\r\n]/.test(s)) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+
+  const updateBulkPreview = () => {
+    const rows = parseBulkRosterText(el('bulk-roster-text').value, el('bulk-default-role').value);
+    const badge = el('bulk-preview-badge');
+    const submitBtn = el('btn-submit-bulk-invite');
+    if (!rows.length) {
+      badge.className = 'badge badge-neutral';
+      badge.textContent = '0 rows ready';
+      submitBtn.disabled = true;
+      return rows;
+    }
+    if (rows.length > 100) {
+      badge.className = 'badge badge-danger';
+      badge.textContent = `${rows.length} rows (max 100 per batch)`;
+      submitBtn.disabled = true;
+      return rows;
+    }
+    const missing = rows.filter((r) => !r.username || !r.email.includes('@')).length;
+    if (missing > 0) {
+      badge.className = 'badge badge-warn';
+      badge.textContent = `${rows.length} rows (${missing} missing username/email)`;
+    } else {
+      badge.className = 'badge badge-ok';
+      badge.textContent = `${rows.length} ${rows.length === 1 ? 'row' : 'rows'} ready`;
+    }
+    submitBtn.disabled = false;
+    return rows;
+  };
+
+  const resetBulkInviteDialog = () => {
+    el('form-bulk-invite').hidden = false;
+    el('bulk-results-view').hidden = true;
+    el('bulk-form-error').hidden = true;
+    el('bulk-roster-text').value = '';
+    el('bulk-csv-file').value = '';
+    state.lastBulkResults = [];
+    updateBulkPreview();
+  };
+
+  el('btn-open-bulk-invite').addEventListener('click', () => {
+    resetBulkInviteDialog();
+    el('dialog-bulk-invite').showModal();
+  });
+
+  el('btn-bulk-another').addEventListener('click', () => {
+    resetBulkInviteDialog();
+    el('bulk-roster-text').focus();
+  });
+
+  el('btn-bulk-upload-csv').addEventListener('click', () => {
+    el('bulk-csv-file').click();
+  });
+
+  el('bulk-csv-file').addEventListener('change', async (ev) => {
+    const file = ev.currentTarget.files?.[0];
+    if (!file) return;
+    if (file.size > 512 * 1024) {
+      el('bulk-form-error').textContent = 'Roster file must be 512 KiB or smaller.';
+      el('bulk-form-error').hidden = false;
+      return;
+    }
+    el('bulk-form-error').hidden = true;
+    const text = await file.text();
+    el('bulk-roster-text').value = text;
+    updateBulkPreview();
+  });
+
+  el('btn-bulk-sample-csv').addEventListener('click', () => {
+    const sample = [
+      'username,email,name,role',
+      'j.rivera,j.rivera@example.org,Jordan Rivera,operator',
+      'a.patel,a.patel@example.org,Asha Patel,viewer',
+      'm.chen,m.chen@example.org,Morgan Chen,admin',
+    ].join('\n') + '\n';
+    const blob = new Blob([sample], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = node('a', { attrs: { href: url, download: 'oscar-hub-users-sample.csv' } });
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  el('bulk-roster-text').addEventListener('input', updateBulkPreview);
+  el('bulk-default-role').addEventListener('change', updateBulkPreview);
+
+  el('form-bulk-invite').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const errBox = el('bulk-form-error');
+    errBox.hidden = true;
+    const rows = updateBulkPreview();
+    if (!rows.length) {
+      errBox.textContent = 'Paste or upload at least one user row.';
+      errBox.hidden = false;
+      return;
+    }
+    if (rows.length > 100) {
+      errBox.textContent = 'Bulk invite supports up to 100 users per batch.';
+      errBox.hidden = false;
+      return;
+    }
+    const submitBtn = el('btn-submit-bulk-invite');
+    submitBtn.disabled = true;
+    submitBtn.textContent = `Creating ${rows.length}…`;
+    try {
+      const resp = await api('POST', '/api/hub/admin/users/bulk-invite', {
+        users: rows,
+        siteSlug: el('bulk-site').value || '',
+      });
+      state.lastBulkResults = Array.isArray(resp.results) ? resp.results : [];
+      const sum = resp.summary || {};
+
+      const sumRow = el('bulk-summary-row');
+      clear(sumRow);
+      sumRow.appendChild(node('span', { className: 'badge badge-ok', text: `Created: ${sum.created || 0}` }));
+      sumRow.appendChild(node('span', { className: 'badge badge-info', text: `Updated: ${sum.updated || 0}` }));
+      sumRow.appendChild(
+        node('span', {
+          className: `badge ${(sum.failed || 0) > 0 ? 'badge-danger' : 'badge-neutral'}`,
+          text: `Failed: ${sum.failed || 0}`,
+        })
+      );
+
+      const tbody = el('bulk-results-tbody');
+      clear(tbody);
+      for (const r of state.lastBulkResults) {
+        const userCell = node('th', { attrs: { scope: 'row' } }, [
+          node('div', { className: 'cell-stack' }, [
+            node('strong', { text: r.name || r.username || `Row ${r.row}` }),
+            node('span', { className: 'muted small', text: `${r.username || '—'} · ${r.email || '—'}` }),
+          ]),
+        ]);
+        const resultBadge = r.ok
+          ? node('span', {
+              className: `badge ${r.created ? 'badge-ok' : 'badge-info'}`,
+              text: r.created ? 'Created' : 'Updated',
+            })
+          : node('span', { className: 'badge badge-danger', text: 'Failed', attrs: { title: r.error || '' } });
+
+        const actionChildren = [];
+        if (r.ok && r.onboarding) {
+          const copyLinkBtn = node('button', {
+            className: 'btn btn-secondary btn-xs',
+            text: 'Copy Link',
+            attrs: { type: 'button' },
+          });
+          copyLinkBtn.addEventListener('click', () => copyText(r.onboarding.recoveryUrl, `${r.username} Passkey link`));
+
+          const copyEmailBtn = node('button', {
+            className: 'btn btn-secondary btn-xs',
+            text: 'Copy Email',
+            attrs: { type: 'button' },
+          });
+          copyEmailBtn.addEventListener('click', () => copyText(r.onboarding.emailBody, `${r.username} email`));
+
+          const mailLink = node('a', {
+            className: 'btn btn-secondary btn-xs',
+            text: 'Mail',
+            attrs: { href: r.onboarding.mailtoUrl },
+          });
+          actionChildren.push(copyLinkBtn, copyEmailBtn, mailLink);
+        } else {
+          actionChildren.push(node('span', { className: 'muted small', text: r.error || 'Invalid row' }));
+        }
+
+        tbody.appendChild(
+          node('tr', {}, [
+            userCell,
+            node('td', { attrs: { 'data-label': 'Role' }, text: r.role || '—' }),
+            node('td', { attrs: { 'data-label': 'Result' } }, [resultBadge]),
+            node('td', { attrs: { 'data-label': 'Onboarding' } }, [
+              node('div', { className: 'row-actions' }, actionChildren),
+            ]),
+          ])
+        );
+      }
+
+      el('form-bulk-invite').hidden = true;
+      el('bulk-results-view').hidden = false;
+      await loadUsers();
+      showBanner(
+        `Bulk invite finished: ${sum.created || 0} created, ${sum.updated || 0} updated, ${sum.failed || 0} failed.`,
+        (sum.failed || 0) > 0 ? 'warn' : 'ok'
+      );
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Create Accounts & Generate Passkey Links';
+    }
+  });
+
+  el('btn-bulk-download-csv').addEventListener('click', () => {
+    const header = [
+      'username',
+      'name',
+      'email',
+      'role',
+      'status',
+      'passkey_setup_url',
+      'expires_at_utc',
+      'hub_portal_url',
+      'video_guide_url',
+      'error',
+    ];
+    const lines = [header.join(',')];
+    for (const r of state.lastBulkResults) {
+      const ob = r.onboarding || {};
+      const status = r.ok ? (r.created ? 'created' : 'updated') : 'failed';
+      lines.push(
+        [
+          r.username,
+          r.name,
+          r.email,
+          r.role,
+          status,
+          ob.recoveryUrl || '',
+          ob.expiresAt || '',
+          ob.hubUrl || '',
+          ob.videoUrl || '',
+          r.error || '',
+        ]
+          .map(csvEscapeSafe)
+          .join(',')
+      );
+    }
+    const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const a = node('a', { attrs: { href: url, download: `oscar-hub-onboarding-${ts}.csv` } });
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showBanner('Downloaded Onboarding CSV with Passkey setup links.', 'ok');
   });
 
   el('form-invite-user').addEventListener('submit', async (ev) => {

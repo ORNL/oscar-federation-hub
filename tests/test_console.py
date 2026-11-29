@@ -364,6 +364,74 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.assertEqual(users["viewer1"]["passkeyCount"], 0)
         self.assertEqual(users["viewer1"]["passkeyNames"], [])
 
+    def test_bulk_invite_users_partial_success_cap_and_non_admin_isolation(self) -> None:
+        # Non-admin must be blocked with 403
+        code, _, _ = self._req(
+            "POST",
+            "/api/hub/admin/users/bulk-invite",
+            headers={"X-Authentik-Username": "op1", "X-Authentik-Groups": "oscar-operators"},
+            body={"users": [{"username": "a.user", "email": "a@example.org", "role": "viewer"}]},
+        )
+        self.assertEqual(code, 403)
+
+        # > 100 users cap must fail closed with 400
+        too_many = [
+            {"username": f"user{i}", "email": f"u{i}@example.org", "role": "viewer"}
+            for i in range(101)
+        ]
+        code, data, _ = self._req(
+            "POST",
+            "/api/hub/admin/users/bulk-invite",
+            body={"users": too_many},
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("100", data["error"])
+
+        # Partial success: 1 created, 1 updated, 1 invalid email isolated cleanly
+        def fake_ak(method: str, path: str, payload=None):
+            if method == "GET" and path.startswith("/core/groups/"):
+                if "oscar-admins" in path:
+                    return {"results": [{"pk": "g-admin", "name": "oscar-admins"}]}
+                if "oscar-operators" in path:
+                    return {"results": [{"pk": "g-op", "name": "oscar-operators"}]}
+                if "oscar-viewers" in path:
+                    return {"results": [{"pk": "g-view", "name": "oscar-viewers"}]}
+            if method == "GET" and path == "/core/users/?username=j.rivera":
+                return {"results": []}
+            if method == "POST" and path == "/core/users/":
+                return {"pk": 101}
+            if method == "GET" and path == "/core/users/?username=a.patel":
+                return {"results": [{"pk": 102, "groups": ["g-op"]}]}
+            if method == "PATCH" and path == "/core/users/102/":
+                return {"pk": 102}
+            if method == "POST" and path.endswith("/recovery/"):
+                return {"link": "http://authentik-server:9000/recovery/use-token/tok-123/"}
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        self.cfg.authentik_request = fake_ak  # type: ignore[method-assign]
+        code, data, _ = self._req(
+            "POST",
+            "/api/hub/admin/users/bulk-invite",
+            body={
+                "siteSlug": "north-gate",
+                "users": [
+                    {"username": "j.rivera", "email": "j.rivera@example.org", "name": "Jordan Rivera", "role": "operator"},
+                    {"username": "a.patel", "email": "a.patel@example.org", "name": "Asha Patel", "role": "viewer"},
+                    {"username": "bad.row", "email": "not-an-email", "name": "Bad Row", "role": "operator"},
+                ],
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(data["summary"], {"total": 3, "created": 1, "updated": 1, "failed": 1})
+        by_u = {r["username"]: r for r in data["results"]}
+        self.assertTrue(by_u["j.rivera"]["ok"])
+        self.assertTrue(by_u["j.rivera"]["created"])
+        self.assertTrue(by_u["j.rivera"]["onboarding"]["recoveryUrl"].startswith("https://auth.hub.example.org/"))
+        self.assertTrue(by_u["a.patel"]["ok"])
+        self.assertFalse(by_u["a.patel"]["created"])
+        self.assertFalse(by_u["bad.row"]["ok"])
+        self.assertIn("email", by_u["bad.row"]["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

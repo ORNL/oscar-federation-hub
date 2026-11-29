@@ -120,6 +120,7 @@
             </div>
             <div class="section-actions">
               <a class="btn btn-secondary" id="link-authentik-users" href="#">Full Authentik Console</a>
+              <button type="button" id="btn-open-bulk-invite" class="btn btn-secondary">Bulk Invite (CSV / Paste)</button>
               <button type="button" id="btn-open-invite-user" class="btn btn-primary">+ Invite User / Tester</button>
             </div>
           </div>
@@ -519,6 +520,96 @@
           <button type="submit" id="btn-confirm-submit" class="btn btn-danger">Confirm</button>
         </div>
       </form>
+    </div>
+  </dialog>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 7: BULK INVITE USERS (CSV / EXCEL PASTE)                        -->
+  <!-- ===================================================================== -->
+  <dialog id="dialog-bulk-invite" closedby="closerequest" aria-labelledby="dialog-bulk-invite-title">
+    <div class="dialog-shell dialog-wide">
+      <div class="dialog-head">
+        <h1 id="dialog-bulk-invite-title">Bulk Invite Users &amp; Generate Passkey Links</h1>
+        <button type="button" class="btn btn-ghost btn-xs dialog-close-btn" data-close-dialog="dialog-bulk-invite" aria-label="Close">Close</button>
+      </div>
+
+      <!-- Step 1: Upload / Paste Roster -->
+      <form id="form-bulk-invite" method="POST" action="/api/hub/admin/users/bulk-invite" novalidate>
+        <p class="muted small">
+          Upload a CSV/TXT file or paste rows from Excel or Google Sheets (up to 100 users per batch).
+          Columns: <code>username, email, name (optional), role (optional: operator | viewer | admin)</code>.
+        </p>
+
+        <div class="bulk-toolbar">
+          <input type="file" id="bulk-csv-file" accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain" hidden>
+          <button type="button" id="btn-bulk-upload-csv" class="btn btn-secondary btn-sm">Upload CSV / TXT File</button>
+          <button type="button" id="btn-bulk-sample-csv" class="btn btn-secondary btn-sm">Download Sample CSV</button>
+          <span id="bulk-preview-badge" class="badge badge-neutral">0 rows ready</span>
+        </div>
+
+        <div class="bulk-grid-2">
+          <div class="field">
+            <label for="bulk-default-role">Default role (when omitted)</label>
+            <select id="bulk-default-role" name="defaultRole">
+              <option value="operator" selected>Operator (oscar-operators)</option>
+              <option value="viewer">Viewer (oscar-viewers)</option>
+              <option value="admin">Administrator (oscar-admins)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="bulk-site">Default site for Video Guide #34 link</label>
+            <select id="bulk-site" name="siteSlug"></select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="bulk-roster-text">User roster (CSV, Excel tab-separated, or semicolon-separated)</label>
+          <textarea
+            id="bulk-roster-text"
+            name="roster"
+            rows="8"
+            placeholder="username,email,name,role&#10;j.rivera,j.rivera@example.org,Jordan Rivera,operator&#10;a.patel,a.patel@example.org,Asha Patel,viewer"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            autofocus
+          ></textarea>
+          <span class="hint">Header row is optional. Existing accounts are updated in place and receive a fresh 72-hour Passkey link.</span>
+        </div>
+
+        <div id="bulk-form-error" class="inline-alert alert-danger" role="alert" hidden></div>
+
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-secondary" data-close-dialog="dialog-bulk-invite">Cancel</button>
+          <button type="submit" id="btn-submit-bulk-invite" class="btn btn-primary" disabled>Create Accounts &amp; Generate Passkey Links</button>
+        </div>
+      </form>
+
+      <!-- Step 2: Results & Export -->
+      <div id="bulk-results-view" class="dialog-body" hidden>
+        <div id="bulk-summary-row" class="bulk-summary-row"></div>
+        <div class="bulk-toolbar">
+          <button type="button" id="btn-bulk-download-csv" class="btn btn-primary btn-sm">Download Onboarding CSV</button>
+          <button type="button" id="btn-bulk-another" class="btn btn-secondary btn-sm">Invite Another Batch</button>
+        </div>
+        <div class="table-wrapper bulk-results-wrap">
+          <table id="bulk-results-table">
+            <caption>Bulk user invite results</caption>
+            <thead>
+              <tr>
+                <th scope="col">User</th>
+                <th scope="col">Role</th>
+                <th scope="col">Result</th>
+                <th scope="col">Onboarding</th>
+              </tr>
+            </thead>
+            <tbody id="bulk-results-tbody"></tbody>
+          </table>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-primary" data-close-dialog="dialog-bulk-invite">Done</button>
+        </div>
+      </div>
     </div>
   </dialog>
 </body>
