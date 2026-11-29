@@ -19,6 +19,7 @@
 (oscar_strip_spoofed_identity) {
 	request_header -X-Authentik-*
 	request_header -X-Oscar-Tunnel-Secret
+	request_header -X-Hub-Internal-Secret
 }
 
 (oscar_authentik_forward_auth) {
@@ -57,13 +58,16 @@ auth.__HUB_DOMAIN__ {
 	}
 }
 
-# 3. Authenticated OSCAR Federation Hub Portal (Site Launcher & Patch Status)
+# 3. Authenticated OSCAR Federation Hub Control Center (Sites, Users, Updates & Backups)
 __HUB_DOMAIN__ {
 	import oscar_security_headers
 	route {
 		import oscar_authentik_forward_auth
-		root * /srv/portal
-		file_server
+		reverse_proxy http://hub-console:8090 {
+			header_up Host {http.request.host}
+			header_up X-Forwarded-Proto https
+			header_up X-Hub-Internal-Secret "{$HUB_CONSOLE_INTERNAL_SECRET}"
+		}
 	}
 }
 

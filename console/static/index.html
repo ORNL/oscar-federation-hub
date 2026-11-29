@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>OSCAR Federation Hub</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <div class="brand-row">
+        <div>
+          <div class="eyebrow">OSCAR Zero-Trust Remote Access</div>
+          <h1 class="brand-title">OSCAR Federation Hub</h1>
+          <p class="brand-sub">
+            <span id="hub-domain-label">Loading hub domain…</span>
+            <span aria-hidden="true"> · </span>
+            <span>Headscale WireGuard + Caddy HTTPS + Authentik SSO</span>
+          </p>
+        </div>
+        <div class="user-summary">
+          <div class="user-chip" id="user-chip">
+            <span id="user-display-name">Signing in…</span>
+            <span class="badge badge-neutral" id="user-role-badge">…</span>
+          </div>
+          <div class="header-actions">
+            <a class="btn btn-secondary btn-sm" id="link-my-account" href="#">My Account &amp; Passkeys</a>
+            <a class="btn btn-secondary btn-sm" id="link-authentik-admin" href="#" hidden>Authentik Admin</a>
+            <a class="btn btn-ghost btn-sm" href="/outpost.goauthentik.io/sign_out">Sign Out</a>
+          </div>
+        </div>
+      </div>
+
+      <div id="admin-tablist" class="tablist" role="tablist" aria-label="Hub workspace sections" hidden>
+        <button type="button" role="tab" id="tab-sites" class="tab-btn" aria-selected="true" tabindex="0" data-panel="panel-sites">
+          Sites &amp; Tunnels
+        </button>
+        <button type="button" role="tab" id="tab-users" class="tab-btn" aria-selected="false" tabindex="-1" data-panel="panel-users">
+          Users &amp; Invites
+        </button>
+        <button type="button" role="tab" id="tab-updates" class="tab-btn" aria-selected="false" tabindex="-1" data-panel="panel-updates">
+          Updates &amp; Backups
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-content">
+    <div class="wrap">
+      <p class="visually-hidden">Status announcements</p>
+      <div id="sr-live-region" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+
+      <div id="status-banner-region" role="region" aria-label="Notifications" class="status-banner" hidden>
+        <span id="status-banner-text"></span>
+        <button type="button" id="status-banner-dismiss" class="btn btn-ghost btn-xs" aria-label="Dismiss notification">Dismiss</button>
+      </div>
+
+      <!-- =================================================================== -->
+      <!-- PANEL 1: CONNECTED SITES & TUNNELS                                  -->
+      <!-- =================================================================== -->
+      <section id="panel-sites" role="tabpanel" aria-labelledby="tab-sites">
+        <div class="panel-inner">
+          <div class="section-head">
+            <div>
+              <h2>Connected OSCAR Sites</h2>
+              <p class="muted">Launch live OSCAR consoles, Practice Sandboxes, or register new facility tunnels.</p>
+            </div>
+            <div class="section-actions" id="sites-admin-actions" hidden>
+              <button type="button" id="btn-refresh-sites" class="btn btn-secondary">Refresh Status</button>
+              <button type="button" id="btn-open-add-site" class="btn btn-primary">+ Add OSCAR Site</button>
+            </div>
+          </div>
+
+          <div id="sites-grid" class="sites-grid" aria-live="polite">
+            <div class="empty-card">Loading connected OSCAR sites…</div>
+          </div>
+
+          <!-- Admin-only Zero-Click SSO Reference Card -->
+          <details id="sso-reference-details" class="card details-card" hidden>
+            <summary class="details-summary">
+              <span>Zero-Click SSO &amp; OIDC Setup Values for OSCAR Sites</span>
+              <span class="badge badge-info">Admin Reference</span>
+            </summary>
+            <div class="details-body">
+              <p class="muted">
+                Copy these values into <strong>OSCAR Viewer &rarr; Users &amp; Access &rarr; Sign-In &amp; SSO Policy</strong> on any connected OSCAR site so users never sign in twice.
+              </p>
+              <dl class="kv-grid" id="sso-reference-list"></dl>
+              <div class="secret-reveal-row">
+                <button type="button" id="btn-reveal-sso-secrets" class="btn btn-secondary" aria-expanded="false" aria-controls="sso-secrets-box">
+                  Reveal Shared Secrets
+                </button>
+                <span class="muted small">Secrets stay hidden until you explicitly reveal them.</span>
+              </div>
+              <div id="sso-secrets-box" class="secrets-box" hidden></div>
+            </div>
+          </details>
+
+          <!-- Non-admin clean stack summary -->
+          <section id="viewer-stack-summary" class="card" hidden>
+            <h3>Hub Security Stack</h3>
+            <p class="muted">All site traffic travels through an outbound WireGuard mesh protected by Authentik Passkeys and automatic HTTPS.</p>
+            <div id="viewer-versions-grid" class="versions-strip"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- PANEL 2: USERS & PASSKEY INVITES (ADMIN ONLY)                       -->
+      <!-- =================================================================== -->
+      <section id="panel-users" role="tabpanel" aria-labelledby="tab-users" hidden>
+        <div class="panel-inner">
+          <div class="section-head">
+            <div>
+              <h2>Federated Users &amp; Passkey Invites</h2>
+              <p class="muted">Invite testers with a 2-step Passkey + Video #34 onboarding email, change roles, or revoke access immediately across all sites.</p>
+            </div>
+            <div class="section-actions">
+              <a class="btn btn-secondary" id="link-authentik-users" href="#">Full Authentik Console</a>
+              <button type="button" id="btn-open-invite-user" class="btn btn-primary">+ Invite User / Tester</button>
+            </div>
+          </div>
+
+          <search class="search-bar">
+            <form id="user-search-form" action="#" method="GET">
+              <label for="user-search-input" class="visually-hidden">Filter users</label>
+              <input
+                type="search"
+                id="user-search-input"
+                name="q"
+                placeholder="Filter by name, username, email, or role…"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+              >
+              <button type="button" id="btn-reload-users" class="btn btn-secondary">Reload Users</button>
+            </form>
+          </search>
+
+          <div class="card table-card">
+            <div class="table-wrapper">
+              <table id="users-table">
+                <caption>Federated Authentik user directory</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">User</th>
+                    <th scope="col">OSCAR Role</th>
+                    <th scope="col">Passkey</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="users-tbody">
+                  <tr><td colspan="5" class="muted">Loading users…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- PANEL 3: UPDATES, COMPATIBILITY GUARD & BACKUPS (ADMIN ONLY)        -->
+      <!-- =================================================================== -->
+      <section id="panel-updates" role="tabpanel" aria-labelledby="tab-updates" hidden>
+        <div class="panel-inner">
+          <div class="section-head">
+            <div>
+              <h2>Hub Health, Security Updates &amp; Backups</h2>
+              <p class="muted">Monitor container health, check ORNL-tested security releases with breaking-change protection, and run atomic backups or restores.</p>
+            </div>
+            <div class="section-actions">
+              <button type="button" id="btn-refresh-health" class="btn btn-secondary">Refresh Health</button>
+              <button type="button" id="btn-apply-acl" class="btn btn-secondary">Re-Apply WireGuard ACL</button>
+            </div>
+          </div>
+
+          <!-- Host Agent & Container Health Card -->
+          <section class="card">
+            <div class="card-head">
+              <h3>Live Stack Health &amp; Host Resources</h3>
+              <span id="agent-status-badge" class="badge badge-neutral">Checking agent…</span>
+            </div>
+            <div id="agent-offline-alert" class="inline-alert alert-warn" hidden>
+              <strong>Host maintenance agent is not running on this server.</strong>
+              <span>User management and update checks still work live, while container upgrades, site tunnels, and backups require running <code>sudo ./oscar-hub.sh install-agent</code> once on the Hub host.</span>
+            </div>
+            <div id="resources-strip" class="metrics-strip"></div>
+            <div id="containers-grid" class="containers-grid"></div>
+          </section>
+
+          <!-- Tested Hub Updates & Breaking-Change Protection -->
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3>Tested Security Updates &amp; Breaking-Change Guard</h3>
+                <p class="muted small" id="update-commit-summary">Click “Check for Updates” to compare this Hub against the latest tested ORNL release.</p>
+              </div>
+              <div class="card-head-actions">
+                <button type="button" id="btn-check-updates" class="btn btn-secondary">Check for Updates</button>
+                <button type="button" id="btn-apply-upgrade" class="btn btn-primary">Apply Tested Hub Update</button>
+              </div>
+            </div>
+
+            <div class="inline-alert alert-info">
+              <strong>Built-in Breaking-Change Protection:</strong>
+              <span>
+                The Hub only installs pinned, ORNL-tested releases — never floating <code>:latest</code> tags. Before touching running containers, pre-flight checks block unsafe PostgreSQL major-version jumps and skipped Authentik minor releases, validate Caddy &amp; Compose configs, create a verified atomic backup, and automatically roll back if any healthcheck fails.
+              </span>
+            </div>
+
+            <div id="update-blockers-box" class="inline-alert alert-danger" hidden></div>
+            <div id="update-warnings-box" class="inline-alert alert-warn" hidden></div>
+
+            <div class="table-wrapper">
+              <table id="updates-table">
+                <caption>Hub component versions and upstream advisories</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Component</th>
+                    <th scope="col">Installed Pin</th>
+                    <th scope="col">Tested ORNL Pin</th>
+                    <th scope="col">Upstream Advisory</th>
+                    <th scope="col">Upgrade Safety</th>
+                  </tr>
+                </thead>
+                <tbody id="updates-tbody">
+                  <tr><td colspan="5" class="muted">Loading component versions…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Atomic Backups & One-Click Restore -->
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3>Atomic Hub Backups &amp; Restore</h3>
+                <p class="muted small">Each archive includes Authentik PostgreSQL dump, Headscale WireGuard state, Caddy site routes, and Hub secrets.</p>
+              </div>
+              <button type="button" id="btn-create-backup" class="btn btn-primary">Create Backup Now</button>
+            </div>
+
+            <div class="table-wrapper">
+              <table id="backups-table">
+                <caption>Available Hub backup archives</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Backup Archive</th>
+                    <th scope="col">Created (UTC)</th>
+                    <th scope="col">Size</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="backups-tbody">
+                  <tr><td colspan="4" class="muted">Loading backups…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Recent Maintenance Jobs -->
+          <details class="card details-card">
+            <summary class="details-summary">
+              <span>Recent Host Operations Log</span>
+              <span id="recent-jobs-count" class="badge badge-neutral">0</span>
+            </summary>
+            <div class="details-body">
+              <div id="recent-jobs-list" class="jobs-list"></div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <footer class="site-footer">
+        OSCAR Federation Hub — Offline local Passkeys on each OSCAR site remain active independently if WAN connectivity is lost.
+      </footer>
+    </div>
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 1: INVITE USER / TESTER                                         -->
+  <!-- ===================================================================== -->
+  <dialog id="dialog-invite-user" closedby="closerequest" aria-labelledby="dialog-invite-title">
+    <div class="dialog-shell">
+      <div class="dialog-head">
+        <h1 id="dialog-invite-title">Invite User or Tester</h1>
+        <button type="button" class="btn btn-ghost btn-xs dialog-close-btn" data-close-dialog="dialog-invite-user" aria-label="Close">Close</button>
+      </div>
+      <form id="form-invite-user" method="POST" action="/api/hub/admin/users/invite" novalidate>
+        <div class="field">
+          <label for="invite-name">Full name <span aria-hidden="true">*</span></label>
+          <input type="text" id="invite-name" name="name" required autocomplete="name" maxlength="80" autofocus aria-describedby="invite-name-help">
+          <span id="invite-name-help" class="hint">Displayed in OSCAR audit trails and the onboarding email.</span>
+        </div>
+
+        <div class="field">
+          <label for="invite-username">Username <span aria-hidden="true">*</span></label>
+          <input type="text" id="invite-username" name="username" required pattern="^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="invite-username-help">
+          <span id="invite-username-help" class="hint">Lowercase letters, numbers, dots, underscores, or hyphens (e.g. j.rivera).</span>
+        </div>
+
+        <div class="field">
+          <label for="invite-email">Email address <span aria-hidden="true">*</span></label>
+          <input type="email" id="invite-email" name="email" required autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="invite-email-help">
+          <span id="invite-email-help" class="hint">Used to address the ready-to-send Passkey setup email.</span>
+        </div>
+
+        <fieldset class="field-fieldset">
+          <legend>OSCAR role group</legend>
+          <label class="radio-card">
+            <input type="radio" name="role" value="operator" checked>
+            <span><strong>Operator (Recommended)</strong> — Adjudicate alarms, view live lanes, launch Practice Sandbox.</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="role" value="viewer">
+            <span><strong>Viewer (Read-Only)</strong> — Observe lanes and history without changing site settings.</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="role" value="admin">
+            <span><strong>Administrator</strong> — Full OSCAR site admin plus access to this Hub Control Center.</span>
+          </label>
+        </fieldset>
+
+        <div class="field">
+          <label for="invite-site">Default site for Video Guide #34 link</label>
+          <select id="invite-site" name="siteSlug"></select>
+        </div>
+
+        <div id="invite-form-error" class="inline-alert alert-danger" role="alert" hidden></div>
+
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-secondary" data-close-dialog="dialog-invite-user">Cancel</button>
+          <button type="submit" id="btn-submit-invite" class="btn btn-primary">Create Account &amp; Generate Passkey Link</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 2: READY-TO-SEND PASSKEY ONBOARDING PACKAGE                     -->
+  <!-- ===================================================================== -->
+  <dialog id="dialog-onboarding" closedby="any" aria-labelledby="dialog-onboarding-title">
+    <div class="dialog-shell">
+      <div class="dialog-head">
+        <h1 id="dialog-onboarding-title">Onboarding Email &amp; Passkey Link Ready</h1>
+        <button type="button" class="btn btn-ghost btn-xs dialog-close-btn" data-close-dialog="dialog-onboarding" aria-label="Close">Close</button>
+      </div>
+      <div class="dialog-body">
+        <p class="muted" id="onboarding-summary"></p>
+        <div class="field">
+          <label for="onboarding-passkey-link">Step 1 — Single-use 1-tap Passkey setup link (valid 72 hours)</label>
+          <div class="copy-row">
+            <input type="text" id="onboarding-passkey-link" readonly>
+            <button type="button" id="btn-copy-passkey-link" class="btn btn-primary">Copy Link</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="onboarding-email-body">Ready-to-send 2-step onboarding email (Passkey + Sandbox Video #34)</label>
+          <textarea id="onboarding-email-body" rows="11" readonly></textarea>
+        </div>
+        <div class="dialog-actions">
+          <a id="btn-mailto-onboarding" class="btn btn-secondary" href="#">Open in Mail App</a>
+          <button type="button" id="btn-copy-email-body" class="btn btn-primary">Copy Full Email</button>
+          <button type="button" class="btn btn-secondary" data-close-dialog="dialog-onboarding">Done</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 3: CHANGE USER ROLE                                             -->
+  <!-- ===================================================================== -->
+  <dialog id="dialog-change-role" closedby="closerequest" aria-labelledby="dialog-role-title">
+    <div class="dialog-shell">
+      <div class="dialog-head">
+        <h1 id="dialog-role-title">Change User Role</h1>
+        <button type="button" class="btn btn-ghost btn-xs dialog-close-btn" data-close-dialog="dialog-change-role" aria-label="Close">Close</button>
+      </div>
+      <form id="form-change-role" method="POST" action="#">
+        <p class="muted" id="change-role-subtitle"></p>
+        <fieldset class="field-fieldset">
+          <legend>Select OSCAR role</legend>
+          <label class="radio-card"><input type="radio" name="newRole" value="admin"><span><strong>Administrator</strong> (<code>oscar-admins</code>)</span></label>
+          <label class="radio-card"><input type="radio" name="newRole" value="operator"><span><strong>Operator</strong> (<code>oscar-operators</code>)</span></label>
+          <label class="radio-card"><input type="radio" name="newRole" value="viewer"><span><strong>Viewer</strong> (<code>oscar-viewers</code>)</span></label>
+        </fieldset>
+        <div id="role-form-error" class="inline-alert alert-danger" role="alert" hidden></div>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-secondary" data-close-dialog="dialog-change-role" autofocus>Cancel</button>
+          <button type="submit" id="btn-submit-role" class="btn btn-primary">Save Role</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 4: ADD OSCAR SITE                                               -->
+  <!-- ===================================================================== -->
+  <dialog id="dialog-add-site" closedby="closerequest" aria-labelledby="dialog-add-site-title">
+    <div class="dialog-shell">
+      <div class="dialog-head">
+        <h1 id="dialog-add-site-title">Register New OSCAR Site</h1>
+        <button type="button" class="btn btn-ghost btn-xs dialog-close-btn" data-close-dialog="dialog-add-site" aria-label="Close">Close</button>
+      </div>
+      <form id="form-add-site" method="POST" action="/api/hub/admin/sites" novalidate>
+        <div class="field">
+          <label for="site-slug">Site slug (DNS hostname prefix) <span aria-hidden="true">*</span></label>
+          <input type="text" id="site-slug" name="slug" required pattern="^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$" autocorrect="off" autocapitalize="none" spellcheck="false" autofocus aria-describedby="site-slug-help">
+          <span id="site-slug-help" class="hint">Lowercase letters, numbers, and hyphens (e.g. <code>east-gate</code> creates <code>east-gate.&lt;hub-domain&gt;</code>).</span>
+        </div>
+
+        <div class="field">
+          <label for="site-display-name">Display name <span aria-hidden="true">*</span></label>
+          <input type="text" id="site-display-name" name="displayName" required maxlength="80" aria-describedby="site-display-help">
+          <span id="site-display-help" class="hint">Friendly site label shown on the Hub Portal (e.g. East Gate Portal).</span>
+        </div>
+
+        <fieldset class="field-fieldset">
+          <legend>Single-use enrollment key lifetime</legend>
+          <label class="radio-card"><input type="radio" name="expireIn" value="24h" checked><span><strong>24 hours</strong> — Standard same-day installation.</span></label>
+          <label class="radio-card"><input type="radio" name="expireIn" value="7d"><span><strong>7 days</strong> — Convenient when coordinating with a remote site technician.</span></label>
+          <label class="radio-card"><input type="radio" name="expireIn" value="1h"><span><strong>1 hour</strong> — Strictest short-lived enrollment window.</span></label>
+        </fieldset>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="site-trusted-headers" name="withTrustedHeaders" checked>
+          <label for="site-trusted-headers">Enable Zero-Click Authentik Forward-Auth SSO headers (recommended)</label>
+        </div>
+
+        <div id="add-site-error" class="inline-alert alert-danger" role="alert" hidden></div>
+
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-secondary" data-close-dialog="dialog-add-site">Cancel</button>
+          <button type="submit" id="btn-submit-add-site" class="btn btn-primary">Register Site &amp; Mint Setup Key</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 5: LIVE HOST OPERATION PROGRESS & SITE ENROLLMENT RESULT        -->
+  <!-- ===================================================================== -->
+  <dialog id="dialog-job" closedby="closerequest" aria-labelledby="dialog-job-title">
+    <div class="dialog-shell dialog-wide">
+      <div class="dialog-head">
+        <h1 id="dialog-job-title">Hub Operation</h1>
+        <button type="button" id="btn-close-job-top" class="btn btn-ghost btn-xs dialog-close-btn" data-close-dialog="dialog-job" aria-label="Close">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="job-status-row">
+          <span id="job-stage-text" class="job-stage">Starting…</span>
+          <span id="job-state-badge" class="badge badge-info">Queued</span>
+        </div>
+        <progress id="job-progress" max="100" value="5"></progress>
+        <p id="job-message" class="muted"></p>
+
+        <!-- Shown on add-site / rotate-site-key completion -->
+        <div id="job-site-key-box" class="site-key-box" hidden>
+          <h2>Site Enrollment Key &amp; Setup Commands</h2>
+          <p class="muted small">Copy or download this single-use key to your OSCAR site server and delete the key file immediately after running the command.</p>
+          <div class="field">
+            <label for="job-enrollment-key">Single-Use WireGuard Enrollment Key</label>
+            <div class="copy-row">
+              <input type="text" id="job-enrollment-key" readonly>
+              <button type="button" id="btn-copy-site-key" class="btn btn-primary">Copy Key</button>
+              <button type="button" id="btn-download-site-key" class="btn btn-secondary">Download .key</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="job-linux-cmd">Linux / Ubuntu OSCAR 4.0+ command</label>
+            <div class="copy-col">
+              <pre id="job-linux-cmd" class="code-block"></pre>
+              <button type="button" id="btn-copy-linux-cmd" class="btn btn-secondary btn-sm">Copy Linux Command</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="job-windows-cmd">Windows 11 OSCAR 4.0+ PowerShell command</label>
+            <div class="copy-col">
+              <pre id="job-windows-cmd" class="code-block"></pre>
+              <button type="button" id="btn-copy-windows-cmd" class="btn btn-secondary btn-sm">Copy Windows Command</button>
+            </div>
+          </div>
+        </div>
+
+        <details id="job-log-details" class="details-sub">
+          <summary>View live command output</summary>
+          <pre id="job-log-output" class="code-block log-block"></pre>
+        </details>
+
+        <div class="dialog-actions">
+          <button type="button" id="btn-job-done" class="btn btn-primary" data-close-dialog="dialog-job">Close</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ===================================================================== -->
+  <!-- MODAL 6: DESTRUCTIVE CONFIRMATION DIALOG                              -->
+  <!-- ===================================================================== -->
+  <dialog id="dialog-confirm" closedby="closerequest" aria-labelledby="dialog-confirm-title">
+    <div class="dialog-shell">
+      <div class="dialog-head">
+        <h1 id="dialog-confirm-title">Confirm Action</h1>
+        <button type="button" class="btn btn-ghost btn-xs dialog-close-btn" data-close-dialog="dialog-confirm" aria-label="Close">Close</button>
+      </div>
+      <form id="form-confirm" method="dialog">
+        <p id="confirm-description" class="muted"></p>
+        <div id="confirm-type-wrap" class="field" hidden>
+          <label for="confirm-type-input" id="confirm-type-label">Type confirmation value</label>
+          <input type="text" id="confirm-type-input" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <div id="confirm-error" class="inline-alert alert-danger" role="alert" hidden></div>
+        <div class="dialog-actions">
+          <button type="button" id="btn-confirm-cancel" class="btn btn-secondary" data-close-dialog="dialog-confirm" autofocus>Cancel</button>
+          <button type="submit" id="btn-confirm-submit" class="btn btn-danger">Confirm</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+</body>
+</html>

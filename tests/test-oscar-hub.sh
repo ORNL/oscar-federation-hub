@@ -41,6 +41,7 @@ assert_file_mode "$state_a/compose.env" 600
 assert_file_mode "$state_a/secrets/oidc-client-secret.txt" 600
 assert_file_mode "$state_a/secrets/oscar-tunnel-shared-secret.txt" 600
 assert_file_mode "$state_a/secrets/authentik-api-token.txt" 600
+assert_file_mode "$state_a/secrets/hub-console-internal-secret.txt" 600
 
 assert_contains "$state_a/headscale/config/config.yaml" "server_url: https://vpn.hub.example.org"
 assert_contains "$state_a/headscale/config/config.yaml" "ipv4: 198.51.100.10"
@@ -61,6 +62,8 @@ assert_contains "$state_a/caddy/Caddyfile" "vpn.hub.example.org"
 assert_contains "$state_a/caddy/Caddyfile" "auth.hub.example.org"
 assert_contains "$state_a/caddy/Caddyfile" "uri /outpost.goauthentik.io/auth/caddy"
 assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Oscar-Tunnel-Secret"
+assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Hub-Internal-Secret"
+assert_contains "$state_a/caddy/Caddyfile" "reverse_proxy http://hub-console:8090"
 
 printf '2. Testing add-site, portal rendering, invite-user, status, upgrade, and remove-site...\n'
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site north-gate \
@@ -100,6 +103,7 @@ if command -v docker >/dev/null 2>&1; then
     if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
         docker run --rm \
             -e OSCAR_TUNNEL_SHARED_SECRET=test-secret-placeholder-value \
+            -e HUB_CONSOLE_INTERNAL_SECRET=test-console-secret-placeholder \
             -v "$state_a/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
             -v "$state_a/caddy/sites:/etc/caddy/sites:ro" \
             "docker.io/library/caddy:${caddy_tag}" \
@@ -140,5 +144,8 @@ if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site test-s
     printf 'FAIL: invalid Headscale expiration format should have been rejected\n' >&2
     exit 1
 fi
+
+printf '5. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
+python3 -m unittest discover -s "$repo_root/tests" -p 'test_*.py' -v
 
 printf 'PASS: All oscar-federation-hub contract tests succeeded.\n'
