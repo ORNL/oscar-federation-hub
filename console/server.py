@@ -336,13 +336,54 @@ class HubConfig:
         users_resp = self.authentik_request("GET", "/core/users/?page_size=200")
         raw_users = users_resp.get("results", []) if isinstance(users_resp, dict) else []
 
-        passkey_counts: dict[int, int] = {}
+        passkey_counts_by_pk: dict[int, int] = {}
+        passkey_counts_by_username: dict[str, int] = {}
+        passkey_names_by_pk: dict[int, list[str]] = {}
+        passkey_names_by_username: dict[str, list[str]] = {}
         try:
-            wa_resp = self.authentik_request("GET", "/authenticators/admin/webauthn/?page_size=500")
-            for dev in wa_resp.get("results", []) if isinstance(wa_resp, dict) else []:
-                uid = dev.get("user")
-                if isinstance(uid, int):
-                    passkey_counts[uid] = passkey_counts.get(uid, 0) + 1
+            page = 1
+            while page <= 20:
+                wa_resp = self.authentik_request(
+                    "GET", f"/authenticators/admin/webauthn/?page_size=500&page={page}"
+                )
+                results = (
+                    wa_resp.get("results", [])
+                    if isinstance(wa_resp, dict)
+                    else (wa_resp if isinstance(wa_resp, list) else [])
+                )
+                for dev in results:
+                    if not isinstance(dev, dict):
+                        continue
+                    raw_user = dev.get("user")
+                    uid: int | None = None
+                    dev_username = ""
+                    if isinstance(raw_user, dict):
+                        raw_pk = raw_user.get("pk")
+                        if isinstance(raw_pk, int):
+                            uid = raw_pk
+                        elif isinstance(raw_pk, str) and raw_pk.isdigit():
+                            uid = int(raw_pk)
+                        dev_username = str(raw_user.get("username") or "").strip()
+                    elif isinstance(raw_user, int):
+                        uid = raw_user
+                    elif isinstance(raw_user, str) and raw_user.isdigit():
+                        uid = int(raw_user)
+                    dev_name = str(dev.get("name") or "").strip()
+                    if uid is not None:
+                        passkey_counts_by_pk[uid] = passkey_counts_by_pk.get(uid, 0) + 1
+                        if dev_name:
+                            passkey_names_by_pk.setdefault(uid, []).append(dev_name)
+                    if dev_username:
+                        passkey_counts_by_username[dev_username] = (
+                            passkey_counts_by_username.get(dev_username, 0) + 1
+                        )
+                        if dev_name:
+                            passkey_names_by_username.setdefault(dev_username, []).append(dev_name)
+                pagination = wa_resp.get("pagination") if isinstance(wa_resp, dict) else None
+                next_page = pagination.get("next") if isinstance(pagination, dict) else 0
+                if not next_page or next_page <= page:
+                    break
+                page = int(next_page)
         except Exception:
             pass
 
@@ -365,6 +406,13 @@ class HubConfig:
             elif "oscar-viewers" in group_names:
                 role = "viewer"
             pk = u.get("pk")
+            pk_count = passkey_counts_by_pk.get(pk, 0) if isinstance(pk, int) else 0
+            uname_count = passkey_counts_by_username.get(uname, 0)
+            pk_names = (
+                passkey_names_by_pk.get(pk)
+                if isinstance(pk, int) and pk in passkey_names_by_pk
+                else passkey_names_by_username.get(uname, [])
+            )
             users.append(
                 {
                     "pk": pk,
@@ -375,7 +423,8 @@ class HubConfig:
                     "isSuperuser": bool(u.get("is_superuser", False)),
                     "groups": sorted(group_names),
                     "role": role,
-                    "passkeyCount": passkey_counts.get(pk, 0) if isinstance(pk, int) else 0,
+                    "passkeyCount": max(pk_count, uname_count),
+                    "passkeyNames": pk_names,
                     "lastLogin": u.get("last_login") or "",
                     "dateJoined": u.get("date_joined") or "",
                     "isSelf": uname == acting_username,
