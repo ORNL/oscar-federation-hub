@@ -122,7 +122,8 @@ run_compose() {
 }
 
 write_compose_env() {
-    local pg_pass ak_secret ak_bootstrap ak_token tunnel_secret admin_email bind_addr stun_bind
+    local hub_domain pg_pass ak_secret ak_bootstrap ak_token tunnel_secret admin_email bind_addr stun_bind
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     pg_pass=$(tr -d '\r\n' <"$secrets_dir/authentik-postgres-password.txt")
     ak_secret=$(tr -d '\r\n' <"$secrets_dir/authentik-secret-key.txt")
     ak_bootstrap=$(tr -d '\r\n' <"$secrets_dir/authentik-bootstrap-password.txt")
@@ -134,12 +135,13 @@ write_compose_env() {
 
     cat >"$compose_env_file" <<EOF
 HUB_STATE_DIR=$state_dir
+HUB_DOMAIN=$hub_domain
 HEADSCALE_VERSION=$HEADSCALE_VERSION
 TAILSCALE_VERSION=$TAILSCALE_VERSION
 CADDY_VERSION=$CADDY_VERSION
 AUTHENTIK_VERSION=$AUTHENTIK_VERSION
 POSTGRES_VERSION=$POSTGRES_VERSION
-HUB_HEADSCALE_URL=http://headscale:8080
+HUB_HEADSCALE_URL=https://vpn.$hub_domain
 CADDY_BIND_ADDRESS=${bind_addr:-0.0.0.0}
 HEADSCALE_STUN_BIND=${stun_bind:-0.0.0.0}
 OSCAR_TUNNEL_SHARED_SECRET=$tunnel_secret

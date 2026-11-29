@@ -50,8 +50,10 @@ services:
     depends_on:
       headscale:
         condition: service_healthy
+      caddy:
+        condition: service_healthy
     environment:
-      HUB_HEADSCALE_URL: "${HUB_HEADSCALE_URL:-http://headscale:8080}"
+      HUB_HEADSCALE_URL: "${HUB_HEADSCALE_URL:-https://vpn.${HUB_DOMAIN:-vpn.local}}"
       HUB_GATEWAY_HOSTNAME: "oscar-hub-gateway"
     volumes:
       - "${HUB_STATE_DIR:-./state}/tailscale-state:/var/lib/tailscale"
@@ -65,6 +67,12 @@ services:
         mkdir -p /var/lib/tailscale/node
         HAD_STATE=0
         [ -s /var/lib/tailscale/node/tailscaled.state ] && HAD_STATE=1
+        for _ in $$(seq 1 30); do
+          if wget -qO- "$$HUB_HEADSCALE_URL/health" >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
         tailscaled \
           --tun=userspace-networking \
           --statedir=/var/lib/tailscale/node \
@@ -254,7 +262,9 @@ services:
       timeout: 5s
       retries: 3
     networks:
-      - hub_internal
+      hub_internal:
+        aliases:
+          - "vpn.${HUB_DOMAIN:-vpn.local}"
     logging:
       driver: json-file
       options:
