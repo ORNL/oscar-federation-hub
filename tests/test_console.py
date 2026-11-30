@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import re
+import socket
 import sys
 import tempfile
 import threading
@@ -105,7 +108,12 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         (self.secrets_dir / "oscar-tunnel-shared-secret.txt").write_text("tunnel-secret-value\n", encoding="utf-8")
         (self.secrets_dir / "oidc-client-secret.txt").write_text("oidc-secret-value\n", encoding="utf-8")
         (self.secrets_dir / "authentik-api-token.txt").write_text("ak-token-value\n", encoding="utf-8")
-        (self.backups_dir / "oscar-hub-backup-20261129T120000Z.tar.gz").write_bytes(b"fake-tgz")
+        (self.secrets_dir / "site-tunnel-secrets").mkdir(parents=True, exist_ok=True)
+        (self.secrets_dir / "site-tunnel-secrets" / "north-gate.txt").write_text(
+            "per-site-north-gate-secret\n", encoding="utf-8"
+        )
+        (self.backups_dir / "oscar-hub-backup-20261129T120000Z.tar.gz.enc").write_bytes(b"fake-enc-tgz")
+        (self.backups_dir / "oscar-hub-backup-20261128T120000Z.tar.gz").write_bytes(b"fake-plain-tgz")
         (self.console_dir / "status.json").write_text(
             json.dumps(
                 {
@@ -135,7 +143,7 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             }
         )
         self.cfg = server.HubConfig()
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.cfg))
+        self.httpd = server.BoundedThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.cfg))
         self.port = self.httpd.server_address[1]
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self._thread.start()
@@ -203,12 +211,20 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertFalse(data["me"]["isAdmin"])
         self.assertEqual(data["sites"][0]["online"], True)
-        self.assertEqual(data["sites"][0]["wireguardIp"], "100.64.0.5")
+        # L-10: Internal WireGuard IP and exact component version pins are withheld from non-Hub-Admins
+        self.assertEqual(data["sites"][0]["wireguardIp"], "")
+        self.assertEqual(data["versions"], {})
+
+        # Hub Admin still sees WireGuard IP and pinned versions
+        adm_code, adm_data, _ = self._req("GET", "/api/hub/overview")
+        self.assertEqual(adm_code, 200)
+        self.assertEqual(adm_data["sites"][0]["wireguardIp"], "100.64.0.5")
+        self.assertIn("HEADSCALE_VERSION", adm_data["versions"])
 
         for admin_path in (
             "/api/hub/admin/status",
             "/api/hub/admin/users",
-            "/api/hub/admin/backups/oscar-hub-backup-20261129T120000Z.tar.gz/download",
+            "/api/hub/admin/backups/oscar-hub-backup-20261129T120000Z.tar.gz.enc/download",
         ):
             c, _, _ = self._req("GET", admin_path, headers=op_headers)
             self.assertEqual(c, 403, f"Expected 403 on {admin_path} for operator")
@@ -298,12 +314,19 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         trav_code, _, _ = self._req("GET", "/api/hub/admin/backups/..%2Fhub.env/download")
         self.assertEqual(trav_code, 400)
 
-        # Legitimate backup download succeeds
-        dl_code, dl_data, _ = self._req(
-            "GET", "/api/hub/admin/backups/oscar-hub-backup-20261129T120000Z.tar.gz/download"
+        # Encrypted backup download succeeds
+        dl_code, dl_data, dl_hdrs = self._req(
+            "GET", "/api/hub/admin/backups/oscar-hub-backup-20261129T120000Z.tar.gz.enc/download"
         )
         self.assertEqual(dl_code, 200)
-        self.assertEqual(dl_data["raw"], b"fake-tgz")
+        self.assertEqual(dl_data["raw"], b"fake-enc-tgz")
+        self.assertEqual(dl_hdrs.get("Connection"), "close")
+
+        # Unencrypted backup archive download is blocked (H-13)
+        plain_code, _, _ = self._req(
+            "GET", "/api/hub/admin/backups/oscar-hub-backup-20261128T120000Z.tar.gz/download"
+        )
+        self.assertEqual(plain_code, 403)
 
     def test_html_served_with_strict_csp_and_no_inline_scripts(self) -> None:
         code, data, hdrs = self._req("GET", "/")
@@ -502,6 +525,7 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
                     "username": "k.stricklin",
                     "name": "Kalyn Stricklin",
                     "email": "k.stricklin@example.org",
+                    "is_active": True,
                     "groups_obj": [{"name": "oscar-admins"}],
                 }
             if method == "POST" and path == "/core/users/30/recovery/":
@@ -546,6 +570,304 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
                 ("/core/users/30/recovery/", {"token_duration": "hours=72"}),
             ],
         )
+
+    def _raw_http(self, raw_bytes: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(raw_bytes)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    def test_c9_fail_closed_empty_internal_secret_and_smuggling_blocked(self) -> None:
+        # 1. Fail closed (503) if HUB_CONSOLE_INTERNAL_SECRET is empty in both env and file
+        os.environ["HUB_CONSOLE_INTERNAL_SECRET"] = ""
+        (self.secrets_dir / "hub-console-internal-secret.txt").unlink()
+        code, data, hdrs = self._req("GET", "/api/hub/overview")
+        self.assertEqual(code, 503)
+        self.assertIn("not configured", data.get("error", "").lower())
+        self.assertEqual(hdrs.get("Connection"), "close")
+
+        # Restore secret for framing tests
+        os.environ["HUB_CONSOLE_INTERNAL_SECRET"] = "topsecret-internal-key"
+
+        # 2. Normal 200 uses HTTP/1.0 + Connection: close so pipelined smuggled requests never share a socket
+        resp = self._raw_http(
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        self.assertTrue(resp.startswith(b"HTTP/1.0 200"))
+        self.assertIn(b"Connection: close\r\n", resp)
+        self.assertEqual(resp.count(b"HTTP/1."), 1)
+
+        # 3. GET with non-zero Content-Length rejected with 400 (even on /healthz)
+        resp_get_body = self._raw_http(
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello"
+        )
+        self.assertTrue(resp_get_body.startswith(b"HTTP/1.0 400"))
+
+        # 4. Transfer-Encoding rejected with 400
+        resp_te = self._raw_http(
+            b"POST /api/hub/admin/backups HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        self.assertTrue(resp_te.startswith(b"HTTP/1.0 400"))
+
+        # 5. Duplicate Content-Length rejected with 400
+        resp_dup = self._raw_http(
+            b"POST /api/hub/admin/backups HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        self.assertTrue(resp_dup.startswith(b"HTTP/1.0 400"))
+
+        # 6. DELETE with body rejected with 400
+        resp_del_body = self._raw_http(
+            b"DELETE /api/hub/admin/sites/north-gate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        self.assertTrue(resp_del_body.startswith(b"HTTP/1.0 400"))
+
+        # 7. Oversized POST Content-Length rejected with 413
+        resp_big = self._raw_http(
+            b"POST /api/hub/admin/backups HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 500000\r\n\r\n"
+        )
+        self.assertTrue(resp_big.startswith(b"HTTP/1.0 413"))
+
+    def test_h13_compose_network_segmentation_and_backup_symlink_rejection(self) -> None:
+        # Symlink in backups_dir rejected BEFORE resolve (L-9)
+        sym = self.backups_dir / "oscar-hub-backup-20261129T130000Z.tar.gz.enc"
+        sym.symlink_to(self.meta_dir / "hub.env")
+        c_sym, _, _ = self._req("GET", f"/api/hub/admin/backups/{sym.name}/download")
+        self.assertEqual(c_sym, 404)
+
+        # Verify compose.yaml network segmentation & hardening invariants
+        compose_txt = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("hub_internal", compose_txt)
+        for net in ("caddy_edge_net", "authentik_db_net", "console_net", "headscale_net", "tunnel_net"):
+            self.assertIn(f"{net}:", compose_txt)
+        self.assertIn("internal: true", compose_txt)
+        self.assertIn("${HUB_CONSOLE_INTERNAL_SECRET:?HUB_CONSOLE_INTERNAL_SECRET required}", compose_txt)
+        self.assertIn('--auth-key="file:/run/secrets/hub_tailscale_auth_key"', compose_txt)
+        self.assertIn("site-secrets:/etc/caddy/site-secrets:ro", compose_txt)
+
+    def test_h14_h15_caddy_templates_cors_path_and_outpost_hardening(self) -> None:
+        caddyfile = (REPO_ROOT / "templates" / "Caddyfile.tmpl").read_text(encoding="utf-8")
+        site_tmpl = (REPO_ROOT / "templates" / "caddy-site.caddy.tmpl").read_text(encoding="utf-8")
+
+        # M-14: no private_ranges proxy trust, block external /outpost.goauthentik.io/auth/*
+        self.assertNotIn("trusted_proxies private_ranges", caddyfile)
+        self.assertIn("handle /outpost.goauthentik.io/auth/*", caddyfile)
+        self.assertIn("oscar_reject_unsafe_paths", caddyfile)
+        self.assertIn("defer", caddyfile)
+        self.assertIn('?Permissions-Policy', caddyfile)
+
+        # H-14: zero Access-Control-Allow-Credentials "true" anywhere in site template
+        self.assertNotIn('Access-Control-Allow-Credentials "true"', site_tmpl)
+        self.assertIn("-Access-Control-Allow-Credentials", site_tmpl)
+        self.assertIn("header_down -Access-Control-Allow-Origin", site_tmpl)
+        self.assertIn("header_down -Access-Control-Allow-Credentials", site_tmpl)
+        self.assertIn("[a-z0-9-]+-sandbox", site_tmpl)
+
+        # H-15: reject unsafe paths before bearer matcher, require >=16 char oscar_fed_ token, strip Cookie
+        self.assertLess(site_tmpl.index("import oscar_reject_unsafe_paths"), site_tmpl.index("handle @federation_bearer"))
+        self.assertIn("oscar_fed_[A-Za-z0-9_-]{16,256}$", site_tmpl)
+        self.assertIn("header_up -Cookie", site_tmpl)
+
+    def test_h16_blueprint_oidc_policy_redirect_regex_webauthn_and_per_site_secrets(self) -> None:
+        bp = (REPO_ROOT / "blueprints" / "oscar-federation.yaml.tmpl").read_text(encoding="utf-8")
+        self.assertIn("target: !KeyOf app-oscar-federation", bp)
+        self.assertIn("target: !KeyOf app-oscar-ztna-edge", bp)
+        self.assertIn("user_verification: __WEBAUTHN_UV__", bp)
+        self.assertIn("webauthn_user_verification: __WEBAUTHN_UV__", bp)
+        self.assertIn('access_token_validity: "__FORWARD_AUTH_VALIDITY__"', bp)
+
+        m = re.search(r"url:\s*'([^']+)'", bp)
+        self.assertIsNotNone(m)
+        pattern = re.compile(m.group(1).replace("__HUB_DOMAIN_ESCAPED__", re.escape("hub.example.org")))
+        for allowed in (
+            "https://north-gate.hub.example.org/login/oidc/callback",
+            "https://a.hub.example.org/login/oidc/callback",
+            "https://site-12.hub.example.org/login/oidc/callback",
+        ):
+            self.assertIsNotNone(pattern.match(allowed), f"Should allow OIDC redirect: {allowed}")
+        for blocked in (
+            "https://north-gate-sandbox.hub.example.org/login/oidc/callback",
+            "https://auth.hub.example.org/login/oidc/callback",
+            "https://vpn.hub.example.org/login/oidc/callback",
+            "https://portal.hub.example.org/login/oidc/callback",
+            "https://console.hub.example.org/login/oidc/callback",
+            "https://hub-gateway.hub.example.org/login/oidc/callback",
+            "https://sub.north-gate.hub.example.org/login/oidc/callback",
+        ):
+            self.assertIsNone(pattern.match(blocked), f"Should block OIDC redirect: {blocked}")
+
+        # Per-site tunnel secrets returned via POST /api/hub/admin/sso-secrets
+        code, sec_data, _ = self._req("POST", "/api/hub/admin/sso-secrets", body={})
+        self.assertEqual(code, 200)
+        self.assertEqual(sec_data["tunnelSharedSecret"], "tunnel-secret-value")
+        self.assertEqual(sec_data["siteTunnelSecrets"], {"north-gate": "per-site-north-gate-secret"})
+
+    def test_h17_reserved_slugs_blocked_in_console(self) -> None:
+        for bad_slug in (
+            "hub-gateway",
+            "oscar-hub-gateway",
+            "auth",
+            "vpn",
+            "portal",
+            "console",
+            "api",
+            "www",
+            "north-sandbox",
+            "oscar-hub-extra",
+        ):
+            c_add, err, _ = self._req(
+                "POST",
+                "/api/hub/admin/sites",
+                body={"slug": bad_slug, "displayName": "Bad", "expireIn": "24h"},
+            )
+            self.assertEqual(c_add, 400, f"Reserved slug '{bad_slug}' must be blocked on add")
+            self.assertIn("reserved", err.get("error", "").lower())
+
+            c_del, _, _ = self._req("DELETE", f"/api/hub/admin/sites/{bad_slug}")
+            self.assertEqual(c_del, 400, f"Reserved slug '{bad_slug}' must be blocked on delete")
+
+    def test_m13_protected_accounts_inactive_recovery_crlf_and_role_session_revocation(self) -> None:
+        # 1. CRLF / control chars in display name rejected
+        c_crlf, _, _ = self._req(
+            "POST",
+            "/api/hub/admin/users/invite",
+            body={
+                "username": "alice",
+                "email": "alice@example.org",
+                "name": "Alice\r\nBcc: attacker@evil.example",
+                "role": "operator",
+            },
+        )
+        self.assertEqual(c_crlf, 400)
+
+        # 2. Inviting akadmin or ak-outpost-* rejected
+        for protected_u in ("akadmin", "ak-outpost-1234"):
+            c_prot, _, _ = self._req(
+                "POST",
+                "/api/hub/admin/users/invite",
+                body={"username": protected_u, "email": "p@example.org", "role": "viewer"},
+            )
+            self.assertEqual(c_prot, 400)
+
+        # 3. create_recovery_link rejects akadmin, service_account, and suspended/inactive user
+        def fake_ak_guards(method: str, path: str, payload=None):
+            if path == "/core/users/1/":
+                return {"pk": 1, "username": "akadmin", "is_active": True, "type": "internal"}
+            if path == "/core/users/2/":
+                return {"pk": 2, "username": "svc-bot", "is_active": True, "type": "service_account"}
+            if path == "/core/users/3/":
+                return {"pk": 3, "username": "suspended.user", "is_active": False, "type": "internal"}
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        self.cfg.authentik_request = fake_ak_guards  # type: ignore[method-assign]
+        for uid in (1, 2, 3):
+            c_rec, _, _ = self._req("POST", f"/api/hub/admin/users/{uid}/recovery-link", body={})
+            self.assertEqual(c_rec, 400, f"Recovery link should be blocked for user pk={uid}")
+
+        # 4. update_user_role demotion revokes active Authentik sessions immediately
+        calls: list[tuple[str, str]] = []
+
+        def fake_ak_role(method: str, path: str, payload=None):
+            calls.append((method, path))
+            if method == "GET" and path == "/core/users/25/":
+                return {"pk": 25, "username": "bob", "is_active": True, "type": "internal", "groups": ["g-admin"]}
+            if method == "GET" and path.startswith("/core/groups/"):
+                if "oscar-admins" in path:
+                    return {"results": [{"pk": "g-admin", "name": "oscar-admins"}]}
+                if "oscar-operators" in path:
+                    return {"results": [{"pk": "g-op", "name": "oscar-operators"}]}
+                if "oscar-viewers" in path:
+                    return {"results": [{"pk": "g-view", "name": "oscar-viewers"}]}
+            if method == "PATCH" and path == "/core/users/25/":
+                self.assertEqual(payload, {"groups": ["g-view"]})
+                return {"pk": 25}
+            if method == "GET" and path.startswith("/core/authenticated_sessions/"):
+                return {"results": [{"uuid": "sess-bob-1", "user": 25}, {"uuid": "sess-other", "user": 99}]}
+            if method == "DELETE":
+                return {}
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        self.cfg.authentik_request = fake_ak_role  # type: ignore[method-assign]
+        c_role, r_data, _ = self._req("POST", "/api/hub/admin/users/25/role", body={"role": "viewer"})
+        self.assertEqual(c_role, 200)
+        self.assertEqual(r_data["revokedSessions"], 1)
+        self.assertIn(("DELETE", "/core/authenticated_sessions/sess-bob-1/"), calls)
+        self.assertNotIn(("DELETE", "/core/authenticated_sessions/sess-other/"), calls)
+
+    def test_l9_l10_l12_csrf_origin_groups_regex_redaction_and_headers(self) -> None:
+        # L-9: Missing Origin on POST rejected
+        c_no_orig, _, _ = self._req("POST", "/api/hub/admin/backups", headers={"Origin": ""}, body={})
+        self.assertEqual(c_no_orig, 403)
+
+        # L-9: Comma in group name cannot spoof authentik Admins
+        c_comma, _, _ = self._req(
+            "GET",
+            "/api/hub/admin/status",
+            headers={"X-Authentik-Username": "tricky", "X-Authentik-Groups": "oscar-viewers,authentik Admins"},
+        )
+        self.assertEqual(c_comma, 403)
+
+        # L-9: User with no recognized OSCAR/Hub group fails closed (403)
+        c_nogrp, _, _ = self._req(
+            "GET",
+            "/api/hub/overview",
+            headers={"X-Authentik-Username": "outsider", "X-Authentik-Groups": "unrelated-group"},
+        )
+        self.assertEqual(c_nogrp, 403)
+
+        # L-9: Trailing newline rejected by \Z regexes
+        self.assertIsNone(server.SLUG_RE.match("north-gate\n"))
+        self.assertIsNone(server.JOB_ID_RE.match("20261129T120000Z-abcdef012345\n"))
+
+        # L-10: Raw Authentik internal error body is NOT reflected in 502 responses
+        orig_urlopen = urllib.request.urlopen
+
+        def fake_urlopen(req, *args, **kwargs):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "authentik-server:9000" in url:
+                raise urllib.error.HTTPError(
+                    url=url,
+                    code=500,
+                    msg="Internal Server Error",
+                    hdrs={},
+                    fp=io.BytesIO(b"SECRET_DB_TRACEBACK_SENSITIVE_DETAIL"),
+                )
+            return orig_urlopen(req, *args, **kwargs)
+
+        try:
+            urllib.request.urlopen = fake_urlopen  # type: ignore[assignment]
+            c_err, err_data, _ = self._req("GET", "/api/hub/admin/users")
+        finally:
+            urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
+        self.assertEqual(c_err, 502)
+        self.assertNotIn("SECRET_DB_TRACEBACK", err_data.get("error", ""))
+        self.assertIn("HTTP 500", err_data.get("error", ""))
+
+        # L-12: Referrer-Policy matches Caddy ('no-referrer')
+        _, _, hdrs = self._req("GET", "/api/hub/overview")
+        self.assertEqual(hdrs.get("Referrer-Policy"), "no-referrer")
+
+        # L-10: app.js csvEscapeSafe handles leading-whitespace formula triggers
+        app_js = (REPO_ROOT / "console" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(r"/^[\s]*[=+\-@|]/", app_js)
+
+    def test_m15_bounded_server_concurrency_cap(self) -> None:
+        self.assertTrue(self.httpd.daemon_threads)
+        # Exhaust semaphore and confirm immediate 503 backpressure without spawning unbounded threads
+        acquired = 0
+        while self.httpd._conn_sem.acquire(blocking=False):
+            acquired += 1
+        try:
+            resp = self._raw_http(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            self.assertTrue(resp.startswith(b"HTTP/1.0 503"))
+        finally:
+            for _ in range(acquired):
+                self.httpd._conn_sem.release()
 
 
 if __name__ == "__main__":

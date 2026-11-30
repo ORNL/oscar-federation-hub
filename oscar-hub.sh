@@ -18,6 +18,7 @@ repo_root=$(CDPATH='' cd -- "$script_parent" && pwd -P)
 versions_file="$repo_root/versions.env"
 state_dir="${OSCAR_HUB_STATE_DIR:-$repo_root/state}"
 secrets_dir="$state_dir/secrets"
+site_tunnel_secrets_dir="$secrets_dir/site-tunnel-secrets"
 tokens_dir="$state_dir/tokens"
 rendered_dir="$state_dir/rendered"
 sites_dir="$state_dir/sites"
@@ -25,9 +26,11 @@ backups_dir="$state_dir/backups"
 headscale_cfg_dir="$state_dir/headscale/config"
 caddy_dir="$state_dir/caddy"
 caddy_sites_dir="$caddy_dir/sites"
+caddy_site_secrets_dir="$caddy_dir/site-secrets"
 portal_dir="$state_dir/portal"
 ts_state_dir="$state_dir/tailscale-state"
 console_dir="$state_dir/console"
+console_staging_dir="$console_dir/.staging"
 console_data_dir="$console_dir/data"
 console_jobs_dir="$console_data_dir/jobs"
 console_queue_dir="$console_data_dir/queue"
@@ -38,6 +41,17 @@ compose_env_file="$state_dir/compose.env"
 systemd_dir="${OSCAR_HUB_SYSTEMD_DIR:-/etc/systemd/system}"
 
 LAST_BACKUP_ARCHIVE=""
+_CLEANUP_PATHS=()
+
+_cleanup_temp_paths() {
+    local p
+    if ((${#_CLEANUP_PATHS[@]} > 0)); then
+        for p in "${_CLEANUP_PATHS[@]}"; do
+            [[ -n $p ]] && rm -rf -- "$p" 2>/dev/null || true
+        done
+    fi
+}
+trap '_cleanup_temp_paths' EXIT
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -53,9 +67,40 @@ valid_dns_name() {
     [[ $value =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && $value == *.* && $value != *..* ]]
 }
 
+is_reserved_slug() {
+    local value=$1
+    case $value in
+        hub-gateway|oscar-hub-gateway|auth|vpn|portal|console|api|www|admin|headscale|authentik|caddy|sandbox|status|healthz|metrics|*-sandbox|oscar-hub-*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 valid_slug() {
     local value=$1
-    [[ $value =~ ^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$ ]]
+    [[ $value =~ ^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$ ]] && ! is_reserved_slug "$value"
+}
+
+valid_job_id() {
+    local value=$1
+    [[ $value =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && $value != *..* ]]
+}
+
+valid_display_name() {
+    local value=$1 allow_quotes=${2:-false}
+    python3 - "$value" "$allow_quotes" <<'PY'
+import sys
+val, allow_q = sys.argv[1], sys.argv[2] == "true"
+if len(val) > 100:
+    sys.exit(1)
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+    sys.exit(1)
+if not allow_q and '"' in val:
+    sys.exit(1)
+PY
 }
 
 valid_username() {
@@ -76,6 +121,258 @@ valid_ipv4() {
 valid_hs_expiration() {
     local value=$1
     [[ $value =~ ^[1-9][0-9]*(m|h|d)$ ]]
+}
+
+hs_expiration_to_seconds() {
+    local value=$1 num unit
+    num=${value%?}
+    unit=${value: -1}
+    case $unit in
+        m) printf '%s' $((num * 60)) ;;
+        h) printf '%s' $((num * 3600)) ;;
+        d) printf '%s' $((num * 86400)) ;;
+        *) printf '86400' ;;
+    esac
+}
+
+verify_repo_ownership_when_root() {
+    if [[ $(id -u) -ne 0 && ${OSCAR_HUB_VERIFY_REPO_OWNERSHIP_FORCE:-0} != 1 ]]; then
+        return 0
+    fi
+    python3 - "$repo_root" <<'PY' || fail "Security guard: $repo_root must be owned by root:root and not group/world-writable before running privileged Hub operations (fix with: sudo chown -R root:root '$repo_root' && sudo chmod -R go-w '$repo_root')."
+import os, stat, sys
+root = sys.argv[1]
+required = [
+    root,
+    os.path.join(root, "oscar-hub.sh"),
+    os.path.join(root, "compose.yaml"),
+    os.path.join(root, "versions.env"),
+    os.path.join(root, "console", "compatibility.py"),
+    os.path.join(root, "templates"),
+    os.path.join(root, "blueprints"),
+]
+for path in required:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        sys.exit(1)
+    if stat.S_ISLNK(st.st_mode):
+        sys.exit(1)
+    if st.st_uid != 0:
+        sys.exit(1)
+    if st.st_mode & 0o022:
+        sys.exit(1)
+PY
+}
+
+# Atomically write stdin bytes into target_dir/filename via root-owned 0700 staging dir
+# using O_NOFOLLOW + O_DIRECTORY + fchmod + fchown + renameat (immune to symlink races).
+safe_atomic_write_console_file() {
+    local target_dir=$1 filename=$2 mode_octal=$3 owner_uid=$4 owner_gid=$5
+    mkdir -p "$console_dir" "$console_staging_dir" "$target_dir"
+    chmod 0700 "$console_staging_dir"
+    if [[ $(id -u) -eq 0 ]]; then
+        chown -h 0:0 "$console_staging_dir"
+    fi
+    python3 - "$console_dir" "$console_staging_dir" "$target_dir" "$filename" "$mode_octal" "$owner_uid" "$owner_gid" <<'PY'
+import os, re, secrets, stat, sys
+
+console_dir, stage_dir, target_dir, filename, mode_str, uid_str, gid_str = sys.argv[1:8]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", filename) or ".." in filename:
+    sys.exit(f"Unsafe target filename: {filename}")
+mode = int(mode_str, 8)
+uid = int(uid_str)
+gid = int(gid_str)
+data = sys.stdin.buffer.read()
+
+def open_dir_nofollow(base: str, rel_parts: list[str]) -> int:
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in rel_parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+# Verify stage_dir and target_dir are real directories under console_dir with no symlinks.
+rel_stage = os.path.relpath(stage_dir, console_dir)
+rel_target = os.path.relpath(target_dir, console_dir)
+if rel_stage.startswith("..") or rel_target.startswith(".."):
+    sys.exit("Target directory escapes console_dir")
+stage_parts = [] if rel_stage == "." else [p for p in rel_stage.split(os.sep) if p and p != "."]
+target_parts = [] if rel_target == "." else [p for p in rel_target.split(os.sep) if p and p != "."]
+
+stage_fd = open_dir_nofollow(console_dir, stage_parts)
+target_fd = -1
+tmp_name = f".stage-{os.getpid()}-{secrets.token_hex(8)}.tmp"
+fd = -1
+try:
+    st_stage = os.fstat(stage_fd)
+    if os.geteuid() == 0 and (st_stage.st_uid != 0 or (st_stage.st_mode & 0o077)):
+        sys.exit("Staging directory must be root-owned 0700")
+    target_fd = open_dir_nofollow(console_dir, target_parts)
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=stage_fd)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.fchmod(fd, mode)
+        if os.geteuid() == 0:
+            os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+        fd = -1
+    # Atomically replace target entry (renameat never follows a symlink at dst)
+    os.replace(tmp_name, filename, src_dir_fd=stage_fd, dst_dir_fd=target_fd)
+except Exception:
+    try:
+        os.unlink(tmp_name, dir_fd=stage_fd)
+    except OSError:
+        pass
+    raise
+finally:
+    if target_fd >= 0:
+        os.close(target_fd)
+    os.close(stage_fd)
+PY
+}
+
+validate_tar_archive() {
+    local archive_path=$1 mode=${2:-state}
+    python3 - "$archive_path" "$mode" <<'PY' || fail "Backup archive failed security validation ($mode): $archive_path"
+import pathlib, sys, tarfile
+
+archive_path, mode = sys.argv[1:3]
+allowed_outer = {".", "state.tar.gz", "authentik.sql", "headscale-data.tar.gz"}
+max_members = 50000
+
+with tarfile.open(archive_path, "r:*") as tf:
+    count = 0
+    for member in tf.getmembers():
+        count += 1
+        if count > max_members:
+            sys.exit("Archive exceeds maximum allowed entry count")
+        name = member.name
+        if not name or "\x00" in name or "\\" in name:
+            sys.exit(f"Invalid archive member name: {name!r}")
+        if name.startswith("/"):
+            sys.exit(f"Absolute path rejected in archive: {name!r}")
+        parts = pathlib.PurePosixPath(name).parts
+        if ".." in parts:
+            sys.exit(f"Path traversal rejected in archive: {name!r}")
+        if member.issym() or member.islnk():
+            sys.exit(f"Link entry rejected in archive: {name!r}")
+        if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+            sys.exit(f"Device/FIFO entry rejected in archive: {name!r}")
+        if not (member.isreg() or member.isdir()):
+            sys.exit(f"Unsupported member type rejected in archive: {name!r}")
+        if mode == "outer":
+            norm = name.lstrip("./") or "."
+            if norm not in allowed_outer:
+                sys.exit(f"Unexpected outer archive entry: {name!r}")
+            if norm != "." and not member.isreg():
+                sys.exit(f"Outer archive entry must be a regular file: {name!r}")
+PY
+}
+
+# Safely extract a pre-validated tar archive into dest_dir using O_DIRECTORY|O_NOFOLLOW
+# directory traversal and atomic O_EXCL|O_NOFOLLOW temp-file replacement (never preserves
+# untrusted archive uid/gid/mode and never follows symlinks on dirs or leaf files).
+safe_extract_tar_archive() {
+    local archive_path=$1 dest_dir=$2 mode=${3:-state}
+    python3 - "$archive_path" "$dest_dir" "$mode" <<'PY' || fail "Safe archive extraction failed ($mode): $archive_path"
+import errno, os, pathlib, secrets, shutil, stat, sys, tarfile
+
+archive_path, dest_dir, mode = sys.argv[1:4]
+skip_roots = {"backups", "console"} if mode == "state" else set()
+allowed_outer = {".", "state.tar.gz", "authentik.sql", "headscale-data.tar.gz"}
+
+root_fd = os.open(dest_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+def ensure_dir_chain(parts: list[str]) -> int:
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            try:
+                nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=cur_fd)
+                nxt_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.exit(f"Refusing to traverse symlink or non-directory at {part!r}")
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+try:
+    with tarfile.open(archive_path, "r:*") as tf:
+        for member in tf.getmembers():
+            name = member.name
+            if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+                sys.exit(f"Invalid archive member name: {name!r}")
+            parts = [p for p in pathlib.PurePosixPath(name).parts if p not in ("", ".")]
+            if ".." in parts:
+                sys.exit(f"Path traversal rejected: {name!r}")
+            if member.issym() or member.islnk() or not (member.isreg() or member.isdir()):
+                sys.exit(f"Unsafe archive entry rejected: {name!r}")
+            if not parts:
+                continue
+            if mode == "outer" and "/".join(parts) not in allowed_outer:
+                sys.exit(f"Unexpected outer archive entry: {name!r}")
+            if parts[0] in skip_roots:
+                continue
+
+            if member.isdir():
+                dfd = ensure_dir_chain(parts)
+                os.close(dfd)
+                continue
+
+            parent_fd = ensure_dir_chain(parts[:-1])
+            leaf = parts[-1]
+            tmp_name = f".restore-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+            try:
+                # Reject pre-existing symlink at destination before replacing
+                try:
+                    lst = os.lstat(leaf, dir_fd=parent_fd)
+                    if stat.S_ISLNK(lst.st_mode):
+                        sys.exit(f"Refusing to overwrite symlink at {'/'.join(parts)!r}")
+                except FileNotFoundError:
+                    pass
+                src = tf.extractfile(member)
+                if src is None:
+                    sys.exit(f"Unable to read regular file member: {name!r}")
+                wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+                try:
+                    with os.fdopen(wfd, "wb") as dst_fh:
+                        wfd = -1
+                        shutil.copyfileobj(src, dst_fh, length=65536)
+                        dst_fh.flush()
+                        os.fsync(dst_fh.fileno())
+                finally:
+                    if wfd >= 0:
+                        os.close(wfd)
+                os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            except Exception:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+                raise
+            finally:
+                os.close(parent_fd)
+finally:
+    os.close(root_fd)
+PY
 }
 
 random_hex() {
@@ -115,6 +412,9 @@ require_initialized() {
 
 ensure_secret_file() {
     local path=$1 bytes=${2:-24}
+    if [[ -L $path ]]; then
+        fail "Refusing to use symlink secret path: $path"
+    fi
     if [[ -f $path ]]; then
         tr -d '\r\n' <"$path"
     else
@@ -135,54 +435,95 @@ run_compose() {
 }
 
 sync_console_runtime_files() {
-    mkdir -p "$console_data_dir" "$console_jobs_dir" "$console_queue_dir" "$console_meta_dir/sites" "$console_secrets_dir" "$backups_dir"
-
-    if [[ -f $config_file ]]; then
-        cp -f -- "$config_file" "$console_meta_dir/hub.env"
-    fi
-
-    # Mirror registered site metadata for unprivileged hub-console (UID 10003) while
-    # preserving strict 0600 root:root permissions on state/sites/*.env.
-    rm -f -- "$console_meta_dir/sites"/*.env
-    local site_file
-    for site_file in "$sites_dir"/*.env; do
-        [[ -f $site_file ]] || continue
-        cp -f -- "$site_file" "$console_meta_dir/sites/$(basename -- "$site_file")"
+    local check_dir
+    for check_dir in \
+        "$console_dir" "$console_staging_dir" "$console_data_dir" \
+        "$console_jobs_dir" "$console_queue_dir" "$console_meta_dir" \
+        "$console_meta_dir/sites" "$console_secrets_dir" \
+        "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"; do
+        [[ ! -L $check_dir ]] || fail "Refusing to operate on symlink directory: $check_dir"
     done
 
-    # Mirror ONLY the 4 secrets needed by hub-console (least privilege: Postgres password,
-    # Authentik secret key, bootstrap password, and WireGuard auth key are never mounted).
+    mkdir -p "$console_dir" "$console_staging_dir" "$console_data_dir" \
+        "$console_jobs_dir" "$console_queue_dir" "$console_meta_dir/sites" \
+        "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"
+
+    chmod 0700 "$console_staging_dir"
+    # Ensure owner-writable before refreshing mirrored read-only directories (important for non-root tests)
+    chmod 0750 "$console_dir" "$console_meta_dir" "$console_meta_dir/sites" "$console_data_dir" \
+        "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"
+
+    # Mirror registered site metadata for unprivileged hub-console (group 10003 read-only)
+    # while preserving strict 0600 root:root permissions on state/sites/*.env.
+    if [[ -f $config_file && ! -L $config_file ]]; then
+        safe_atomic_write_console_file "$console_meta_dir" "hub.env" 0440 0 10003 <"$config_file"
+    fi
+
+    rm -f -- "$console_meta_dir/sites"/*.env
+    local site_file sbase
+    for site_file in "$sites_dir"/*.env; do
+        [[ -f $site_file && ! -L $site_file ]] || continue
+        sbase=$(basename -- "$site_file")
+        safe_atomic_write_console_file "$console_meta_dir/sites" "$sbase" 0440 0 10003 <"$site_file"
+    done
+
+    # Mirror ONLY the minimal secrets needed by hub-console (least privilege: Postgres password,
+    # Authentik secret key, bootstrap password, WireGuard auth key, and backup encryption key
+    # are NEVER mounted into hub-console).
+    # If a dedicated least-privilege service-account token exists at
+    # state/secrets/console-authentik-api-token.txt, prefer it over the bootstrap token.
+    if [[ -s "$secrets_dir/console-authentik-api-token.txt" && ! -L "$secrets_dir/console-authentik-api-token.txt" ]]; then
+        safe_atomic_write_console_file "$console_secrets_dir" "authentik-api-token.txt" 0440 0 10003 <"$secrets_dir/console-authentik-api-token.txt"
+    elif [[ -f "$secrets_dir/authentik-api-token.txt" && ! -L "$secrets_dir/authentik-api-token.txt" ]]; then
+        safe_atomic_write_console_file "$console_secrets_dir" "authentik-api-token.txt" 0440 0 10003 <"$secrets_dir/authentik-api-token.txt"
+    fi
+
     local sec_name
     for sec_name in \
-        authentik-api-token.txt \
         oscar-tunnel-shared-secret.txt \
         oidc-client-secret.txt \
         hub-console-internal-secret.txt; do
-        if [[ -f "$secrets_dir/$sec_name" ]]; then
-            cp -f -- "$secrets_dir/$sec_name" "$console_secrets_dir/$sec_name"
+        if [[ -f "$secrets_dir/$sec_name" && ! -L "$secrets_dir/$sec_name" ]]; then
+            safe_atomic_write_console_file "$console_secrets_dir" "$sec_name" 0440 0 10003 <"$secrets_dir/$sec_name"
         fi
     done
 
-    chmod 0750 "$console_dir" "$console_meta_dir" "$console_meta_dir/sites" "$console_data_dir"
+    # Mirror per-site tunnel shared secrets for Hub Admin SSO reference display
+    rm -f -- "$console_secrets_dir/site-tunnel-secrets"/*.txt
+    if [[ -d $site_tunnel_secrets_dir && ! -L $site_tunnel_secrets_dir ]]; then
+        local st_file st_base
+        for st_file in "$site_tunnel_secrets_dir"/*.txt; do
+            [[ -f $st_file && ! -L $st_file ]] || continue
+            st_base=$(basename -- "$st_file")
+            safe_atomic_write_console_file "$console_secrets_dir/site-tunnel-secrets" "$st_base" 0440 0 10003 <"$st_file"
+        done
+    fi
+
+    chmod 0750 "$console_dir" "$console_meta_dir" "$console_meta_dir/sites" "$console_data_dir" "$backups_dir"
     chmod 0770 "$console_jobs_dir" "$console_queue_dir"
-    chmod 0700 "$console_secrets_dir"
-    chmod 0600 "$console_secrets_dir"/*.txt 2>/dev/null || true
-    chmod 0600 "$console_meta_dir/hub.env" 2>/dev/null || true
-    chmod 0600 "$console_meta_dir/sites"/*.env 2>/dev/null || true
+    chmod 0700 "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets"
 
     if [[ $(id -u) -eq 0 ]]; then
-        chown -R 10003:10003 "$console_meta_dir" "$console_secrets_dir" "$console_data_dir"
-        chmod 0500 "$console_secrets_dir"
-        chmod 0400 "$console_secrets_dir"/*.txt 2>/dev/null || true
-        chmod 0400 "$console_meta_dir/hub.env" 2>/dev/null || true
-        chmod 0400 "$console_meta_dir/sites"/*.env 2>/dev/null || true
-        chown root:10003 "$backups_dir"
-        chmod 0750 "$backups_dir"
+        chown -h 0:0 "$console_staging_dir"
+        # Keep console_dir, console_data_dir, console_meta_dir, and console_secrets_dir owned by
+        # root:10003 (read-only for UID 10003) so hub-console cannot plant symlinks in them.
+        chown -h 0:10003 "$console_dir" "$console_data_dir" "$console_meta_dir" "$console_meta_dir/sites" \
+            "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"
+        chmod 0550 "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets"
+        # Only jobs/ and queue/ are writable by UID 10003 (never recurse chown -R into them!).
+        chown -h 10003:10003 "$console_jobs_dir" "$console_queue_dir"
+
         local bfile
-        for bfile in "$backups_dir"/oscar-hub-backup-*.tar.gz; do
-            [[ -f $bfile ]] || continue
-            chown root:10003 "$bfile"
+        for bfile in "$backups_dir"/oscar-hub-backup-*.tar.gz.enc; do
+            [[ -f $bfile && ! -L $bfile ]] || continue
+            chown -h 0:10003 "$bfile"
             chmod 0640 "$bfile"
+        done
+        # Unencrypted backup archives stay strictly root-only (0600) so hub-console never reads raw Hub secrets.
+        for bfile in "$backups_dir"/oscar-hub-backup-*.tar.gz; do
+            [[ -f $bfile && ! -L $bfile ]] || continue
+            chown -h 0:0 "$bfile"
+            chmod 0600 "$bfile"
         done
     fi
 }
@@ -225,109 +566,228 @@ EOF
     chmod 0600 "$compose_env_file"
 }
 
-render_site_caddyfile() {
-    local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true}
-    local hub_domain esc_slug esc_display esc_domain esc_regex_domain secret_header_line=""
+render_authentik_blueprint() {
+    local hub_domain oidc_client_id forward_auth_validity webauthn_uv
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    oidc_client_id=$(read_kv "$config_file" OIDC_CLIENT_ID)
+    [[ -n $oidc_client_id ]] || oidc_client_id="oscar-federation-hub"
+    forward_auth_validity=$(read_kv "$config_file" HUB_FORWARD_AUTH_VALIDITY)
+    [[ -n $forward_auth_validity ]] || forward_auth_validity="hours=8"
+    webauthn_uv=$(read_kv "$config_file" HUB_WEBAUTHN_USER_VERIFICATION)
+    case $webauthn_uv in
+        required|preferred|discouraged) ;;
+        *) webauthn_uv="required" ;;
+    esac
 
-    if [[ $with_trusted_headers == true ]]; then
-        # shellcheck disable=SC2016
-        secret_header_line='					header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
+    # Read OIDC client secret directly from file in Python so it never appears in argv
+    python3 - \
+        "$repo_root/blueprints/oscar-federation.yaml.tmpl" \
+        "$rendered_dir/oscar-federation.yaml" \
+        "$secrets_dir/oidc-client-secret.txt" \
+        "$hub_domain" \
+        "$oidc_client_id" \
+        "$forward_auth_validity" \
+        "$webauthn_uv" <<'PY'
+import os, re, sys
+
+tmpl_path, out_path, secret_file, domain, client_id, fa_validity, webauthn_uv = sys.argv[1:8]
+with open(secret_file, "r", encoding="utf-8") as sf:
+    oidc_secret = sf.read().strip()
+with open(tmpl_path, "r", encoding="utf-8") as tf:
+    text = tf.read()
+escaped_domain = re.escape(domain)
+text = (
+    text.replace("__HUB_DOMAIN__", domain)
+    .replace("__HUB_DOMAIN_ESCAPED__", escaped_domain)
+    .replace("__OIDC_CLIENT_ID__", client_id)
+    .replace("__OIDC_CLIENT_SECRET__", oidc_secret)
+    .replace("__FORWARD_AUTH_VALIDITY__", fa_validity)
+    .replace("__WEBAUTHN_UV__", webauthn_uv)
+)
+tmp_path = f"{out_path}.tmp.{os.getpid()}"
+with open(tmp_path, "w", encoding="utf-8") as of:
+    of.write(text)
+os.chmod(tmp_path, 0o644)
+os.replace(tmp_path, out_path)
+PY
+}
+
+render_site_caddyfile() {
+    local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true} secret_scope=${4:-}
+    local hub_domain secret_header_line="" per_site_secret_file="$site_tunnel_secrets_dir/$site_slug.txt"
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    mkdir -p "$caddy_sites_dir" "$caddy_site_secrets_dir"
+    chmod 0700 "$caddy_site_secrets_dir"
+
+    if [[ -z $secret_scope ]]; then
+        if [[ -s $per_site_secret_file && ! -L $per_site_secret_file ]]; then
+            secret_scope="per-site"
+        else
+            secret_scope="global"
+        fi
     fi
 
-    esc_slug=$(escape_sed_replacement "$site_slug")
-    esc_display=$(escape_sed_replacement "$display_name")
-    esc_domain=$(escape_sed_replacement "$hub_domain")
-    esc_regex_domain=$(escape_sed_replacement "$(printf '%s' "$hub_domain" | sed -e 's/\./\\./g')")
+    if [[ $with_trusted_headers == true ]]; then
+        if [[ $secret_scope == per-site && -s $per_site_secret_file && ! -L $per_site_secret_file ]]; then
+            # Write per-site secret snippet inside 0700 root-only caddy/site-secrets/
+            # without exposing raw secret in argv or 0644 caddy/sites/<slug>.caddy.
+            python3 - "$per_site_secret_file" "$caddy_site_secrets_dir/$site_slug.caddy" <<'PY'
+import os, sys
+sec_file, out_file = sys.argv[1:3]
+with open(sec_file, "r", encoding="utf-8") as fh:
+    secret = fh.read().strip()
+if not secret or '"' in secret or "\n" in secret or "\r" in secret:
+    sys.exit("Invalid per-site tunnel shared secret")
+tmp = f"{out_file}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as of:
+        of.write(f'header_up X-Oscar-Tunnel-Secret "{secret}"\n')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out_file)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+            secret_header_line="					import /etc/caddy/site-secrets/$site_slug.caddy"
+        else
+            rm -f -- "$caddy_site_secrets_dir/$site_slug.caddy"
+            # shellcheck disable=SC2016
+            secret_header_line='					header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
+        fi
+    else
+        rm -f -- "$caddy_site_secrets_dir/$site_slug.caddy"
+    fi
 
-    awk -v shl="$secret_header_line" '{
-        if ($0 == "__TRUSTED_SECRET_HEADER_LINE__") {
-            if (length(shl) > 0) print shl
-        } else {
-            print $0
-        }
-    }' "$repo_root/templates/caddy-site.caddy.tmpl" \
-        | sed \
-            -e "s/__SITE_SLUG__/$esc_slug/g" \
-            -e "s/__SITE_DISPLAY_NAME__/$esc_display/g" \
-            -e "s/__HUB_DOMAIN__/$esc_domain/g" \
-            -e "s/__HUB_DOMAIN_ESCAPED__/$esc_regex_domain/g" >"$caddy_sites_dir/$site_slug.caddy"
-    chmod 0644 "$caddy_sites_dir/$site_slug.caddy"
+    python3 - \
+        "$repo_root/templates/caddy-site.caddy.tmpl" \
+        "$caddy_sites_dir/$site_slug.caddy" \
+        "$site_slug" \
+        "$display_name" \
+        "$hub_domain" \
+        "$secret_header_line" <<'PY'
+import os, re, sys
+
+tmpl_path, out_path, slug, display_name, domain, secret_line = sys.argv[1:7]
+with open(tmpl_path, "r", encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+escaped_domain = re.escape(domain)
+out_lines = []
+for line in lines:
+    if line == "__TRUSTED_SECRET_HEADER_LINE__":
+        if secret_line:
+            out_lines.append(secret_line)
+        continue
+    out_lines.append(
+        line.replace("__SITE_SLUG__", slug)
+        .replace("__SITE_DISPLAY_NAME__", display_name)
+        .replace("__HUB_DOMAIN__", domain)
+        .replace("__HUB_DOMAIN_ESCAPED__", escaped_domain)
+    )
+tmp = f"{out_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as of:
+    of.write("\n".join(out_lines) + "\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, out_path)
+PY
 }
 
 render_all_site_caddyfiles() {
-    local hub_domain admin_email esc_domain esc_email site_file slug display trusted
+    local hub_domain admin_email esc_domain esc_email site_file slug display trusted scope
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
     esc_domain=$(escape_sed_replacement "$hub_domain")
     esc_email=$(escape_sed_replacement "$admin_email")
+    mkdir -p "$caddy_dir" "$caddy_sites_dir" "$caddy_site_secrets_dir"
+    chmod 0700 "$caddy_site_secrets_dir"
     sed \
         -e "s/__HUB_DOMAIN__/$esc_domain/g" \
         -e "s/__ADMIN_EMAIL__/$esc_email/g" \
         "$repo_root/templates/Caddyfile.tmpl" >"$caddy_dir/Caddyfile"
     chmod 0644 "$caddy_dir/Caddyfile"
     for site_file in "$sites_dir"/*.env; do
-        [[ -f $site_file ]] || continue
+        [[ -f $site_file && ! -L $site_file ]] || continue
         slug=$(read_kv "$site_file" SITE_SLUG)
         display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
         trusted=$(read_kv "$site_file" WITH_TRUSTED_HEADERS)
-        [[ -n $slug ]] || continue
-        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}"
+        scope=$(read_kv "$site_file" TUNNEL_SECRET_SCOPE)
+        [[ -n $slug ]] && valid_slug "$slug" || continue
+        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "$scope"
     done
 }
 
 render_portal_html() {
-    local hub_domain cards_html="" found=false site_file slug display esc_display
+    local hub_domain
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    # Render HTML entirely in Python using html.escape(..., quote=True) and literal
+    # string substitution (never awk -v, which decodes \x3c escape sequences).
+    python3 - \
+        "$repo_root/templates/hub-portal.html.tmpl" \
+        "$portal_dir/index.html" \
+        "$sites_dir" \
+        "$hub_domain" \
+        "$HEADSCALE_VERSION" \
+        "$TAILSCALE_VERSION" \
+        "$CADDY_VERSION" \
+        "$AUTHENTIK_VERSION" \
+        "$POSTGRES_VERSION" <<'PY'
+import html, os, pathlib, re, sys
 
-    for site_file in "$sites_dir"/*.env; do
-        [[ -f $site_file ]] || continue
-        found=true
-        slug=$(read_kv "$site_file" SITE_SLUG)
-        display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
-        [[ -n $display ]] || display="OSCAR Site ($slug)"
-        esc_display=$(escape_html "$display")
-        cards_html+=$'        <article class="card">\n'
-        cards_html+="          <h3>${esc_display}</h3>"$'\n'
-        cards_html+="          <div class=\"slug\">${slug}.${hub_domain}</div>"$'\n'
-        cards_html+=$'          <div class="actions">\n'
-        cards_html+="            <a class=\"btn btn-primary\" href=\"https://${slug}.${hub_domain}/\">Open Live Console</a>"$'\n'
-        cards_html+="            <a class=\"btn btn-sandbox\" href=\"https://${slug}-sandbox.${hub_domain}/\">Practice Sandbox</a>"$'\n'
-        cards_html+="            <a class=\"btn btn-secondary\" href=\"https://${slug}.${hub_domain}/video-guides/index.html#34-start-training-sandbox-and-academy\">Sandbox Video #34</a>"$'\n'
-        cards_html+=$'          </div>\n'
-        cards_html+=$'        </article>\n'
-    done
+tmpl_path, out_path, sites_dir, hub_domain, v_hs, v_ts, v_caddy, v_ak, v_pg = sys.argv[1:10]
+slug_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\Z")
+cards = []
+sites_path = pathlib.Path(sites_dir)
+if sites_path.is_dir():
+    for sf in sorted(sites_path.glob("*.env")):
+        if sf.is_symlink() or not sf.is_file():
+            continue
+        kv = {}
+        for line in sf.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        slug = kv.get("SITE_SLUG", "").lower()
+        if not slug or not slug_re.match(slug):
+            continue
+        display = kv.get("SITE_DISPLAY_NAME") or f"OSCAR Site ({slug})"
+        esc_display = html.escape(display, quote=True)
+        esc_dom = html.escape(hub_domain, quote=True)
+        cards.append(
+            f'        <article class="card">\n'
+            f'          <h3>{esc_display}</h3>\n'
+            f'          <div class="slug">{slug}.{esc_dom}</div>\n'
+            f'          <div class="actions">\n'
+            f'            <a class="btn btn-primary" href="https://{slug}.{esc_dom}/">Open Live Console</a>\n'
+            f'            <a class="btn btn-sandbox" href="https://{slug}-sandbox.{esc_dom}/">Practice Sandbox</a>\n'
+            f'            <a class="btn btn-secondary" href="https://{slug}.{esc_dom}/video-guides/index.html#34-start-training-sandbox-and-academy">Sandbox Video #34</a>\n'
+            f'          </div>\n'
+            f'        </article>'
+        )
 
-    local cards_block
-    if [[ $found == true ]]; then
-        cards_block=$'      <div class="grid">\n'"${cards_html}"$'      </div>'
-    else
-        cards_block='      <div class="empty">No OSCAR sites registered yet. Run <code>sudo ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal"</code> on the Hub server.</div>'
-    fi
+if cards:
+    cards_block = '      <div class="grid">\n' + "\n".join(cards) + '\n      </div>'
+else:
+    cards_block = '      <div class="empty">No OSCAR sites registered yet. Run <code>sudo ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal"</code> on the Hub server.</div>'
 
-    local esc_domain esc_hs esc_ts esc_caddy esc_ak esc_pg
-    esc_domain=$(escape_sed_replacement "$hub_domain")
-    esc_hs=$(escape_sed_replacement "$HEADSCALE_VERSION")
-    esc_ts=$(escape_sed_replacement "$TAILSCALE_VERSION")
-    esc_caddy=$(escape_sed_replacement "$CADDY_VERSION")
-    esc_ak=$(escape_sed_replacement "$AUTHENTIK_VERSION")
-    esc_pg=$(escape_sed_replacement "$POSTGRES_VERSION")
-
-    awk -v cards="$cards_block" '{
-        if ($0 == "__SITE_CARDS_HTML__") {
-            print cards
-        } else {
-            print $0
-        }
-    }' "$repo_root/templates/hub-portal.html.tmpl" \
-        | sed \
-            -e "s/__HUB_DOMAIN__/$esc_domain/g" \
-            -e "s/__HEADSCALE_VERSION__/$esc_hs/g" \
-            -e "s/__TAILSCALE_VERSION__/$esc_ts/g" \
-            -e "s/__CADDY_VERSION__/$esc_caddy/g" \
-            -e "s/__AUTHENTIK_VERSION__/$esc_ak/g" \
-            -e "s/__POSTGRES_VERSION__/$esc_pg/g" >"$portal_dir/index.html"
-    chmod 0644 "$portal_dir/index.html"
+tmpl = pathlib.Path(tmpl_path).read_text(encoding="utf-8")
+rendered = (
+    tmpl.replace("__SITE_CARDS_HTML__", cards_block)
+    .replace("__HUB_DOMAIN__", html.escape(hub_domain, quote=True))
+    .replace("__HEADSCALE_VERSION__", html.escape(v_hs, quote=True))
+    .replace("__TAILSCALE_VERSION__", html.escape(v_ts, quote=True))
+    .replace("__CADDY_VERSION__", html.escape(v_caddy, quote=True))
+    .replace("__AUTHENTIK_VERSION__", html.escape(v_ak, quote=True))
+    .replace("__POSTGRES_VERSION__", html.escape(v_pg, quote=True))
+)
+tmp = f"{out_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write(rendered)
+os.chmod(tmp, 0o644)
+os.replace(tmp, out_path)
+PY
 }
 
 reload_caddy_if_running() {
@@ -353,7 +813,7 @@ detect_live_postgres_major() {
 
 publish_host_status() {
     [[ -f $config_file ]] || return 0
-    mkdir -p "$console_data_dir"
+    mkdir -p "$console_dir" "$console_staging_dir" "$console_data_dir"
 
     local agent_active="false"
     if [[ ${OSCAR_HUB_IN_AGENT:-0} == 1 ]]; then
@@ -376,11 +836,12 @@ publish_host_status() {
         git_date=$(git -C "$repo_root" log -1 --format=%cI HEAD 2>/dev/null || true)
     fi
 
-    local status_tmp="$console_data_dir/.status.json.tmp.$$"
-    python3 - "$status_tmp" "$agent_active" "$containers_raw" "$nodes_raw" "$live_pg" "$git_commit" "$git_branch" "$git_date" "$state_dir" <<'PY'
-import datetime as dt, json, os, shutil, sys
+    python3 - "$agent_active" "$containers_raw" "$nodes_raw" "$live_pg" "$git_commit" "$git_branch" "$git_date" "$state_dir" "$backups_dir" <<'PY' \
+        | safe_atomic_write_console_file "$console_data_dir" "status.json" 0640 0 10003
+import datetime as dt, json, os, pathlib, re, shutil, sys
 
-out_path, agent_str, containers_raw, nodes_raw, live_pg, git_commit, git_branch, git_date, state_dir = sys.argv[1:10]
+agent_str, containers_raw, nodes_raw, live_pg, git_commit, git_branch, git_date, state_dir, backups_dir = sys.argv[1:10]
+backup_re = re.compile(r"^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.enc)?\Z")
 
 containers = []
 raw_c = containers_raw.strip()
@@ -430,6 +891,24 @@ try:
 except Exception:
     pass
 
+backups = []
+bpath = pathlib.Path(backups_dir)
+if bpath.is_dir() and not bpath.is_symlink():
+    for entry in sorted(bpath.glob("oscar-hub-backup-*"), reverse=True):
+        if entry.is_symlink() or not entry.is_file() or not backup_re.match(entry.name):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        backups.append({
+            "filename": entry.name,
+            "sizeBytes": st.st_size,
+            "createdAt": dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "encrypted": entry.name.endswith(".tar.gz.enc"),
+            "downloadable": entry.name.endswith(".tar.gz.enc"),
+        })
+
 ram_total_mib = 0
 ram_used_mib = 0
 try:
@@ -460,6 +939,7 @@ payload = {
     "updatedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "containers": containers,
     "wireguardNodes": wg_nodes,
+    "backups": backups,
     "resources": {
         "ramUsedMiB": ram_used_mib,
         "ramTotalMiB": ram_total_mib,
@@ -473,17 +953,8 @@ payload = {
     },
     "livePostgresMajor": int(live_pg) if live_pg.isdigit() else None,
 }
-with open(out_path, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2)
-    fh.write("\n")
+print(json.dumps(payload, indent=2))
 PY
-    mv -f -- "$status_tmp" "$console_data_dir/status.json"
-    if [[ $(id -u) -eq 0 ]]; then
-        chown 10003:10003 "$console_data_dir/status.json"
-        chmod 0640 "$console_data_dir/status.json"
-    else
-        chmod 0644 "$console_data_dir/status.json"
-    fi
 }
 
 ensure_headscale_user_id() {
@@ -507,22 +978,54 @@ PY
         | python3 -c "import json, sys; print(json.load(sys.stdin)['id'])"
 }
 
+select_deletable_site_headscale_nodes() {
+    local nodes_json=$1 hostname=$2
+    python3 - "$nodes_json" "$hostname" <<'PY'
+import json, sys
+
+nodes = json.loads(sys.argv[1] or "[]") or []
+target = str(sys.argv[2] or "").strip()
+if not target.startswith("oscar-") or target == "oscar-hub-gateway":
+    sys.exit(0)
+
+for n in nodes:
+    if not isinstance(n, dict):
+        continue
+    all_tags = set()
+    for key in ("forced_tags", "valid_tags", "forcedTags", "validTags", "tags"):
+        val = n.get(key)
+        if isinstance(val, list):
+            all_tags.update(str(t) for t in val)
+    # Never delete the Hub gateway node or any non-site node
+    if "tag:oscar-hub-gateway" in all_tags or "tag:oscar-hub" in all_tags:
+        continue
+    if "tag:oscar-site" not in all_tags:
+        continue
+    user_obj = n.get("user")
+    if isinstance(user_obj, dict):
+        uname = str(user_obj.get("name") or "")
+        if uname and uname != "oscar-sites":
+            continue
+    node_name = str(n.get("name") or "")
+    given_name = str(n.get("given_name") or n.get("givenName") or "")
+    if node_name == "oscar-hub-gateway" or given_name == "oscar-hub-gateway":
+        continue
+    if node_name == target or given_name == target:
+        print(n["id"])
+PY
+}
+
 delete_headscale_nodes_by_hostname() {
     local hostname=$1 nodes_json node_id
+    if [[ $hostname == "oscar-hub-gateway" || $hostname != oscar-* ]]; then
+        fail "Refusing to delete protected or non-site Headscale node '$hostname'."
+    fi
     nodes_json=$(run_compose exec -T headscale headscale nodes list -o json 2>/dev/null || printf '[]')
     while IFS= read -r node_id; do
         [[ -n $node_id ]] || continue
         info "Removing Headscale node id=$node_id (hostname=$hostname)..."
         run_compose exec -T headscale headscale nodes delete -i "$node_id" --force >/dev/null
-    done < <(python3 - "$nodes_json" "$hostname" <<'PY'
-import json, sys
-nodes = json.loads(sys.argv[1] or "[]") or []
-target = sys.argv[2]
-for n in nodes:
-    if n.get("name") == target or n.get("given_name") == target:
-        print(n["id"])
-PY
-)
+    done < <(select_deletable_site_headscale_nodes "$nodes_json" "$hostname")
 }
 
 usage() {
@@ -550,6 +1053,8 @@ Commands:
                      --expire-in <duration>          Enrollment key lifetime (default: 24h; e.g. 12h, 24h, 7d)
                      --with-trusted-headers          Enable zero-click Authentik header SSO (default: ON)
                      --no-trusted-headers            Disable tunnel shared-secret header injection (OIDC only)
+                     --use-global-tunnel-secret      Use legacy global OSCAR_TUNNEL_SHARED_SECRET instead of per-site secret
+                     --rotate-tunnel-secret          Mint/rotate a dedicated per-site tunnel shared secret
                      --no-mint-key                   Update Caddy route in place without minting a new WireGuard key
                      --dry-run                       Render configs without invoking Docker/Headscale
 
@@ -570,17 +1075,21 @@ Commands:
 
   apply-acl        Re-apply state/headscale/config/acl.hujson to Headscale
   status           Show container health, connected WireGuard sites, URLs, and pinned versions
-  backup           Create an atomic backup of Authentik DB, Headscale DB, and state/
+  backup           Create an atomic encrypted backup of Authentik DB, Headscale DB, and state/
                    Options:
                      --output <dir>                  Output directory (default: <state>/backups)
+                     --passphrase-file <file>        Optional passphrase/key file (default: <state>/secrets/hub-backup-key.txt)
+                     --unencrypted                   Write root-only 0600 unencrypted .tar.gz archive (not browser-downloadable)
   restore          Restore Authentik DB, Headscale state, and Hub config from a backup archive
                    Options:
-                     <archive.tar.gz>                Backup archive path (required)
+                     <archive.tar.gz[.enc]>          Backup archive path (required)
+                     --passphrase-file <file>        Optional passphrase/key file for .tar.gz.enc archives
                      --no-safety-backup              Skip automatic pre-restore emergency snapshot
   check-updates    Compare pinned versions.env tags against latest upstream GitHub releases
   upgrade          Run breaking-change guards, back up the Hub, pull pinned images, upgrade, and auto-rollback on failure
                    Options:
-                     --pull                          Fast-forward git pull tested ORNL Hub changes before upgrading
+                     --pull                          Fast-forward git pull signature-verified ORNL Hub changes before upgrading
+                     --allow-unsigned                Break-glass override to permit --pull without cryptographic git signature verification
                      --skip-backup                   Skip automatic pre-upgrade backup
                      --allow-major-postgres          Override PostgreSQL major-version guard (advanced)
                      --dry-run                       Preview upgrade and run pre-flight compatibility checks only
@@ -618,6 +1127,7 @@ cmd_install_prereqs() {
 cmd_install_agent() {
     require_initialized
     [[ $(id -u) -eq 0 ]] || fail "install-agent must be run as root (sudo ./oscar-hub.sh install-agent)."
+    verify_repo_ownership_when_root
     command -v systemctl >/dev/null 2>&1 || fail "systemd is required to install oscar-hub-agent."
     load_versions
     sync_console_runtime_files
@@ -630,6 +1140,15 @@ After=docker.service
 [Service]
 Type=oneshot
 TimeoutStartSec=1800
+UMask=0077
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 Environment=OSCAR_HUB_STATE_DIR=$state_dir
 Environment=OSCAR_HUB_IN_AGENT=1
 ExecStart=/bin/bash $repo_root/oscar-hub.sh agent-tick
@@ -671,52 +1190,232 @@ EOF
 
 cmd_agent_tick() {
     require_initialized
+    verify_repo_ownership_when_root
     load_versions
-    mkdir -p "$console_dir" "$console_data_dir" "$console_jobs_dir" "$console_queue_dir"
+    mkdir -p "$console_dir" "$console_staging_dir" "$console_data_dir" "$console_jobs_dir" "$console_queue_dir"
+    chmod 0700 "$console_staging_dir"
+    if [[ $(id -u) -eq 0 ]]; then
+        chown -h 0:0 "$console_staging_dir"
+    fi
 
     exec 9>"$console_dir/.agent.lock"
     if ! flock -n 9; then
         return 0
     fi
 
-    # Scrub any minted enrollment keys older than 15 minutes and prune job results > 24h
-    python3 - "$console_jobs_dir" <<'PY'
-import json, os, time
-from pathlib import Path
+    # Scrub any minted enrollment keys older than 5 minutes and prune job results > 24h.
+    # Uses O_DIRECTORY|O_NOFOLLOW + root-only .staging + fchown/fchmod + renameat so
+    # UID 10003 symlinks inside jobs/ can never redirect root reads/writes/chowns.
+    python3 - "$console_dir" "$console_staging_dir" "$console_jobs_dir" <<'PY'
+import json, os, re, secrets, stat, sys, time
 
-jobs_dir = Path(os.sys.argv[1])
-now = time.time()
-for p in jobs_dir.glob("*.result.json"):
+console_dir, stage_dir, jobs_dir = sys.argv[1:4]
+job_file_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.result\.json\Z")
+
+def open_dir_nofollow(base: str, rel: str) -> int:
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        st = p.stat()
-        age = now - st.st_mtime
-        if age > 86400:
-            p.unlink(missing_ok=True)
-            continue
-        if age > 900:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            res = data.get("result")
-            if isinstance(res, dict) and res.get("enrollmentKey"):
-                res.pop("enrollmentKey", None)
-                res["enrollmentKeyExpiredFromUi"] = True
-                tmp = p.with_suffix(".tmp")
-                tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, p)
+        for part in [p for p in rel.split(os.sep) if p and p != "."]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
     except Exception:
-        pass
+        os.close(fd)
+        raise
+
+try:
+    stage_fd = open_dir_nofollow(console_dir, os.path.relpath(stage_dir, console_dir))
+    jobs_fd = open_dir_nofollow(console_dir, os.path.relpath(jobs_dir, console_dir))
+except OSError:
+    sys.exit(0)
+
+now = time.time()
+try:
+    for entry in os.scandir(jobs_fd):
+        name = entry.name
+        if not name.endswith(".result.json"):
+            continue
+        try:
+            lst = os.lstat(name, dir_fd=jobs_fd)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                # Reject/remove symlinks planted in container-writable jobs/
+                if stat.S_ISLNK(lst.st_mode):
+                    os.unlink(name, dir_fd=jobs_fd)
+                continue
+            if not job_file_re.match(name) or ".." in name:
+                continue
+            age = now - lst.st_mtime
+            if age > 86400:
+                os.unlink(name, dir_fd=jobs_fd)
+                continue
+            if age > 300 and lst.st_size <= 1_048_576:
+                rfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=jobs_fd)
+                try:
+                    rst = os.fstat(rfd)
+                    if not stat.S_ISREG(rst.st_mode) or rst.st_size > 1_048_576:
+                        continue
+                    with os.fdopen(rfd, "r", encoding="utf-8") as fh:
+                        rfd = -1
+                        data = json.load(fh)
+                finally:
+                    if rfd >= 0:
+                        os.close(rfd)
+                res = data.get("result") if isinstance(data, dict) else None
+                if isinstance(res, dict) and res.get("enrollmentKey"):
+                    res.pop("enrollmentKey", None)
+                    res["enrollmentKeyExpiredFromUi"] = True
+                    encoded = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+                    tmp_name = f".scrub-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+                    wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=stage_fd)
+                    try:
+                        os.write(wfd, encoded)
+                        os.fsync(wfd)
+                        os.fchmod(wfd, 0o640)
+                        if os.geteuid() == 0:
+                            os.fchown(wfd, 10003, 10003)
+                    finally:
+                        os.close(wfd)
+                    os.replace(tmp_name, name, src_dir_fd=stage_fd, dst_dir_fd=jobs_fd)
+        except Exception:
+            pass
+finally:
+    os.close(jobs_fd)
+    os.close(stage_fd)
 PY
 
-    local req_file
-    for req_file in "$console_queue_dir"/*.request.json "$console_jobs_dir"/*.request.json; do
-        [[ -f $req_file ]] || continue
-        local processing="$req_file.processing.$$"
-        mv -f -- "$req_file" "$processing" 2>/dev/null || continue
+    # Prune expired or already-enrolled single-use site enrollment keys on disk (L-11)
+    python3 - "$sites_dir" "$tokens_dir" "$console_data_dir/status.json" <<'PY'
+import json, os, pathlib, time
+
+sites_dir, tokens_dir, status_path = [pathlib.Path(p) for p in os.sys.argv[1:4]]
+if not tokens_dir.is_dir() or tokens_dir.is_symlink():
+    raise SystemExit(0)
+
+online_slugs = set()
+try:
+    if status_path.is_file() and not status_path.is_symlink():
+        st_data = json.loads(status_path.read_text(encoding="utf-8"))
+        for n in st_data.get("wireguardNodes", []) or []:
+            if isinstance(n, dict) and n.get("online"):
+                name = str(n.get("name") or n.get("givenName") or "").lower()
+                if name.startswith("oscar-"):
+                    online_slugs.add(name[len("oscar-"):])
+except Exception:
+    pass
+
+now = time.time()
+for kfile in tokens_dir.glob("*.key"):
+    if kfile.is_symlink() or not kfile.is_file():
+        continue
+    slug = kfile.stem.lower()
+    should_remove = slug in online_slugs
+    if not should_remove:
+        env_file = sites_dir / f"{slug}.env"
+        exp_epoch = 0
+        if env_file.is_file() and not env_file.is_symlink():
+            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("KEY_EXPIRES_EPOCH="):
+                    raw_exp = line.split("=", 1)[1].strip()
+                    if raw_exp.isdigit():
+                        exp_epoch = int(raw_exp)
+                    break
+        try:
+            mtime = kfile.stat().st_mtime
+        except OSError:
+            continue
+        if exp_epoch > 0 and now >= exp_epoch:
+            should_remove = True
+        elif exp_epoch == 0 and (now - mtime) > 604800:
+            should_remove = True
+    if should_remove:
+        try:
+            kfile.unlink()
+        except OSError:
+            pass
+PY
+
+    # Atomically claim queued *.request.json files into root-only .staging using
+    # O_DIRECTORY|O_NOFOLLOW so symlinks in container-writable queue/jobs are rejected.
+    local staged_reqs=()
+    local staged_path
+    while IFS= read -r staged_path; do
+        [[ -n $staged_path ]] && staged_reqs+=("$staged_path")
+    done < <(python3 - "$console_dir" "$console_staging_dir" "$console_queue_dir" "$console_jobs_dir" <<'PY'
+import os, re, secrets, stat, sys
+
+console_dir, stage_dir, queue_dir, jobs_dir = sys.argv[1:5]
+req_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.request\.json\Z")
+
+def open_dir_nofollow(base: str, rel: str) -> int:
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in [p for p in rel.split(os.sep) if p and p != "."]:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+try:
+    stage_fd = open_dir_nofollow(console_dir, os.path.relpath(stage_dir, console_dir))
+except OSError:
+    sys.exit(0)
+
+try:
+    for src_dir in (queue_dir, jobs_dir):
+        try:
+            src_fd = open_dir_nofollow(console_dir, os.path.relpath(src_dir, console_dir))
+        except OSError:
+            continue
+        try:
+            names = sorted(e.name for e in os.scandir(src_fd) if e.name.endswith(".request.json"))
+            for name in names:
+                try:
+                    lst = os.lstat(name, dir_fd=src_fd)
+                    if stat.S_ISLNK(lst.st_mode):
+                        os.unlink(name, dir_fd=src_fd)
+                        continue
+                    if not stat.S_ISREG(lst.st_mode) or not req_re.match(name) or ".." in name:
+                        os.unlink(name, dir_fd=src_fd)
+                        continue
+                    staged_name = f"req-{os.getpid()}-{secrets.token_hex(8)}.json"
+                    os.replace(name, staged_name, src_dir_fd=src_fd, dst_dir_fd=stage_fd)
+                    print(os.path.join(stage_dir, staged_name))
+                except OSError:
+                    pass
+        finally:
+            os.close(src_fd)
+finally:
+    os.close(stage_fd)
+PY
+)
+
+    local processing
+    if ((${#staged_reqs[@]} > 0)); then
+    for processing in "${staged_reqs[@]}"; do
+        [[ -f $processing && ! -L $processing ]] || continue
 
         local job_id action requested_by created_at p_slug p_display p_expire p_trusted p_filename p_pull
         eval "$(python3 - "$processing" <<'PY'
-import json, shlex, sys
+import json, os, shlex, stat, sys
+path = sys.argv[1]
+d = {}
 try:
-    d = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_size <= 65536:
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                parsed = json.load(fh)
+                if isinstance(parsed, dict):
+                    d = parsed
+    finally:
+        if fd >= 0:
+            os.close(fd)
 except Exception:
     d = {}
 params = d.get("params") if isinstance(d.get("params"), dict) else {}
@@ -737,24 +1436,33 @@ for k, v in vals.items():
 PY
 )"
         rm -f -- "$processing"
-        [[ -n $job_id ]] || continue
+        # Strict jobId validation before creating any log or result file (C-7)
+        if ! valid_job_id "$job_id"; then
+            printf 'WARNING: Rejected queued request with invalid jobId.\n' >&2
+            continue
+        fi
 
-        local res_file="$console_jobs_dir/$job_id.result.json"
         local log_file
-        log_file=$(mktemp "$console_dir/.job-$job_id.XXXXXX.log")
+        log_file=$(mktemp "$console_staging_dir/.job-$job_id.XXXXXX.log")
+        chmod 0600 "$log_file"
 
         write_job_state() {
             local j_state=$1 j_stage=$2 j_progress=$3 j_msg=$4 j_result_json=${5:-"{}"}
-            python3 - "$res_file" "$job_id" "$action" "$requested_by" "$created_at" "$j_state" "$j_stage" "$j_progress" "$j_msg" "$log_file" "$j_result_json" <<'PY'
+            # Pass j_result_json via fd 3 (never sys.argv) and stage atomically via root-only .staging
+            python3 - "$job_id" "$action" "$requested_by" "$created_at" "$j_state" "$j_stage" "$j_progress" "$j_msg" "$log_file" 3<<<"$j_result_json" <<'PY' \
+                | safe_atomic_write_console_file "$console_jobs_dir" "$job_id.result.json" 0640 10003 10003
 import datetime as dt, json, os, sys
 
-res_path, job_id, action, req_by, created_at, st, stage, prog, msg, log_path, res_json = sys.argv[1:12]
+job_id, action, req_by, created_at, st, stage, prog, msg, log_path = sys.argv[1:10]
 now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 try:
-    log_txt = open(log_path, "r", encoding="utf-8", errors="replace").read()[-16000:]
+    with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+        log_txt = lf.read()[-16000:]
 except OSError:
     log_txt = ""
 try:
+    with os.fdopen(3, "r", encoding="utf-8") as rf:
+        res_json = rf.read().strip()
     res_obj = json.loads(res_json) if res_json else {}
 except Exception:
     res_obj = {}
@@ -772,16 +1480,8 @@ payload = {
     "log": log_txt,
     "result": res_obj,
 }
-tmp = f"{res_path}.tmp.{os.getpid()}"
-with open(tmp, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2)
-    fh.write("\n")
-os.replace(tmp, res_path)
+print(json.dumps(payload, indent=2))
 PY
-            if [[ $(id -u) -eq 0 ]]; then
-                chown 10003:10003 "$res_file"
-                chmod 0640 "$res_file"
-            fi
         }
 
         write_job_state "running" "Running $action" 25 "Executing allowlisted Hub operation '$action'..."
@@ -790,8 +1490,8 @@ PY
 
         case $action in
             add-site)
-                if ! valid_slug "$p_slug" || ! valid_hs_expiration "$p_expire"; then
-                    printf 'Rejected invalid add-site parameters.\n' >"$log_file"
+                if ! valid_slug "$p_slug" || ! valid_hs_expiration "$p_expire" || ! valid_display_name "${p_display:-OSCAR Site ($p_slug)}" false; then
+                    printf 'Rejected invalid or reserved add-site parameters.\n' >"$log_file"
                     rc=1
                 else
                     local hdr_flag="--with-trusted-headers"
@@ -800,12 +1500,13 @@ PY
                         --display-name "${p_display:-OSCAR Site ($p_slug)}" \
                         --expire-in "$p_expire" \
                         "$hdr_flag" >"$log_file" 2>&1 || rc=$?
-                    if [[ $rc -eq 0 && -f "$tokens_dir/$p_slug.key" ]]; then
-                        local minted_key
-                        minted_key=$(tr -d '\r\n' <"$tokens_dir/$p_slug.key")
-                        extra_json=$(python3 - "$p_slug" "$hub_domain" "$minted_key" <<'PY'
+                    if [[ $rc -eq 0 && -f "$tokens_dir/$p_slug.key" && ! -L "$tokens_dir/$p_slug.key" ]]; then
+                        # Read enrollment key directly from 0600 file (never pass secret in sys.argv)
+                        extra_json=$(python3 - "$p_slug" "$hub_domain" "$tokens_dir/$p_slug.key" <<'PY'
 import json, sys
-slug, dom, key = sys.argv[1:4]
+slug, dom, key_file = sys.argv[1:4]
+with open(key_file, "r", encoding="utf-8") as kf:
+    key = kf.read().strip()
 linux_cmd = (
     f"sudo bash oscar.sh remote-access enable \\\n"
     f"  --domain {dom} \\\n"
@@ -828,12 +1529,14 @@ print(json.dumps({
 }))
 PY
 )
+                        # UI already delivers the enrollment key to the admin modal; remove disk copy immediately (L-11)
+                        rm -f -- "$tokens_dir/$p_slug.key"
                     fi
                 fi
                 ;;
             remove-site)
                 if ! valid_slug "$p_slug"; then
-                    printf 'Rejected invalid site slug.\n' >"$log_file"
+                    printf 'Rejected invalid or reserved site slug.\n' >"$log_file"
                     rc=1
                 else
                     bash "$repo_root/oscar-hub.sh" remove-site "$p_slug" >"$log_file" 2>&1 || rc=$?
@@ -843,7 +1546,7 @@ PY
                 bash "$repo_root/oscar-hub.sh" backup >"$log_file" 2>&1 || rc=$?
                 ;;
             restore)
-                if [[ ! $p_filename =~ ^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$ || ! -f "$backups_dir/$p_filename" ]]; then
+                if [[ ! $p_filename =~ ^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.enc)?$ || -L "$backups_dir/$p_filename" || ! -f "$backups_dir/$p_filename" ]]; then
                     printf 'Rejected invalid backup archive filename.\n' >"$log_file"
                     rc=1
                 else
@@ -877,6 +1580,7 @@ PY
         fi
         rm -f -- "$log_file"
     done
+    fi
 
     sync_console_runtime_files
     OSCAR_HUB_IN_AGENT=1 publish_host_status
@@ -915,23 +1619,23 @@ cmd_init() {
 
     load_versions
 
-    mkdir -p "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$backups_dir" \
-        "$headscale_cfg_dir" "$caddy_sites_dir" "$portal_dir" "$ts_state_dir"
-    chmod 0700 "$state_dir" "$secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir"
+    mkdir -p "$secrets_dir" "$site_tunnel_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$backups_dir" \
+        "$headscale_cfg_dir" "$caddy_sites_dir" "$caddy_site_secrets_dir" "$portal_dir" "$ts_state_dir"
+    chmod 0700 "$state_dir" "$secrets_dir" "$site_tunnel_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir" "$caddy_site_secrets_dir"
     chmod 0755 "$headscale_cfg_dir" "$caddy_dir" "$caddy_sites_dir" "$portal_dir"
     if [[ $(id -u) -eq 0 ]]; then
         chown 10002:10002 "$ts_state_dir"
     fi
 
     local oidc_client_id="oscar-federation-hub"
-    local oidc_client_secret
-    oidc_client_secret=$(ensure_secret_file "$secrets_dir/oidc-client-secret.txt" 24)
+    ensure_secret_file "$secrets_dir/oidc-client-secret.txt" 24 >/dev/null
     ensure_secret_file "$secrets_dir/authentik-postgres-password.txt" 24 >/dev/null
     ensure_secret_file "$secrets_dir/authentik-secret-key.txt" 32 >/dev/null
     ensure_secret_file "$secrets_dir/authentik-bootstrap-password.txt" 16 >/dev/null
     ensure_secret_file "$secrets_dir/authentik-api-token.txt" 24 >/dev/null
     ensure_secret_file "$secrets_dir/oscar-tunnel-shared-secret.txt" 24 >/dev/null
     ensure_secret_file "$secrets_dir/hub-console-internal-secret.txt" 24 >/dev/null
+    ensure_secret_file "$secrets_dir/hub-backup-key.txt" 32 >/dev/null
     if [[ ! -f "$secrets_dir/hub-tailscale-auth-key.txt" ]]; then
         : >"$secrets_dir/hub-tailscale-auth-key.txt"
         chmod 0600 "$secrets_dir/hub-tailscale-auth-key.txt"
@@ -945,14 +1649,13 @@ PUBLIC_IPV4=$public_ip
 OIDC_CLIENT_ID=$oidc_client_id
 CADDY_BIND_ADDRESS=$bind_address
 HEADSCALE_STUN_BIND=$bind_address
+HUB_FORWARD_AUTH_VALIDITY=hours=8
+HUB_WEBAUTHN_USER_VERIFICATION=required
 EOF
     chmod 0600 "$config_file"
 
-    local esc_domain esc_email esc_secret esc_regex_domain derp_ip_line=""
+    local esc_domain derp_ip_line=""
     esc_domain=$(escape_sed_replacement "$domain")
-    esc_email=$(escape_sed_replacement "$admin_email")
-    esc_secret=$(escape_sed_replacement "$oidc_client_secret")
-    esc_regex_domain=$(escape_sed_replacement "$(printf '%s' "$domain" | sed -e 's/\./\\./g')")
     if [[ -n $public_ip ]]; then
         derp_ip_line="    ipv4: $public_ip"
     fi
@@ -971,14 +1674,8 @@ EOF
     cp "$repo_root/templates/headscale-acl.hujson.tmpl" "$headscale_cfg_dir/acl.hujson"
     chmod 0644 "$headscale_cfg_dir/acl.hujson"
 
-    # 2. Render Authentik 2026+ Blueprint (groups, OIDC, domain forward-auth + embedded outpost, Passkeys)
-    sed \
-        -e "s/__HUB_DOMAIN__/$esc_domain/g" \
-        -e "s/__HUB_DOMAIN_ESCAPED__/$esc_regex_domain/g" \
-        -e "s/__OIDC_CLIENT_ID__/$oidc_client_id/g" \
-        -e "s/__OIDC_CLIENT_SECRET__/$esc_secret/g" \
-        "$repo_root/blueprints/oscar-federation.yaml.tmpl" >"$rendered_dir/oscar-federation.yaml"
-    chmod 0644 "$rendered_dir/oscar-federation.yaml"
+    # 2. Render Authentik 2026+ Blueprint (groups, OIDC + role policy, domain forward-auth, Passkeys)
+    render_authentik_blueprint
 
     # 3. Render Caddyfile, registered site routes, Hub Portal & unprivileged Control Center files
     write_compose_env
@@ -1018,11 +1715,12 @@ EOF
         run_compose up --detach --wait hub-tailscale
 
         # Configure Authentik System Settings base_url so recovery links & admin UI have zero base-URL warnings
-        local ak_tok
-        ak_tok=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
-        python3 - "$domain" "$ak_tok" <<'PY' >/dev/null 2>&1 || true
+        # Read Authentik API token from 0600 file in Python (never pass secret via sys.argv)
+        python3 - "$domain" "$secrets_dir/authentik-api-token.txt" <<'PY' >/dev/null 2>&1 || true
 import json, sys, urllib.request
-dom, tok = sys.argv[1:3]
+dom, tok_path = sys.argv[1:3]
+with open(tok_path, "r", encoding="utf-8") as fh:
+    tok = fh.read().strip()
 req = urllib.request.Request(
     f"https://auth.{dom}/api/v3/admin/settings/",
     data=json.dumps({"base_url": f"https://auth.{dom}"}).encode("utf-8"),
@@ -1073,6 +1771,7 @@ cmd_add_site() {
     load_versions
 
     local site_slug="" display_name="" with_trusted_headers="true" no_mint_key="false" expire_in="24h" dry_run="false"
+    local use_global_secret="false" rotate_tunnel_secret="false"
     if (($# > 0)) && [[ $1 != --* ]]; then
         site_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
         shift
@@ -1082,6 +1781,8 @@ cmd_add_site() {
             --display-name) display_name=${2:-}; shift 2 ;;
             --with-trusted-headers) with_trusted_headers="true"; shift ;;
             --no-trusted-headers) with_trusted_headers="false"; shift ;;
+            --use-global-tunnel-secret) use_global_secret="true"; shift ;;
+            --rotate-tunnel-secret) rotate_tunnel_secret="true"; shift ;;
             --no-mint-key|--no-mint-token|--no-key) no_mint_key="true"; shift ;;
             --expire-in) expire_in=${2:-}; shift 2 ;;
             --dry-run) dry_run="true"; shift ;;
@@ -1090,22 +1791,64 @@ cmd_add_site() {
     done
 
     [[ -n $site_slug ]] || fail "Site slug is required (e.g. ./oscar-hub.sh add-site north-gate)."
+    if is_reserved_slug "$site_slug"; then
+        fail "Site slug '$site_slug' is reserved and cannot be registered."
+    fi
     valid_slug "$site_slug" || fail "Invalid site slug '$site_slug' (use lowercase letters, digits, and hyphens)."
     valid_hs_expiration "$expire_in" || fail "Invalid --expire-in '$expire_in' (examples: 30m, 24h, 7d)."
     [[ -n $display_name ]] || display_name="OSCAR Site ($site_slug)"
-    [[ $display_name != *\"* && $display_name != *$'\n'* ]] || fail "Display name cannot contain quotes or newlines."
+    valid_display_name "$display_name" false || fail "Display name must be <= 100 chars without quotes, control characters, or newlines."
 
-    local hub_domain
+    local hub_domain existing_env="$sites_dir/$site_slug.env"
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    mkdir -p "$site_tunnel_secrets_dir" "$caddy_site_secrets_dir"
+    chmod 0700 "$site_tunnel_secrets_dir" "$caddy_site_secrets_dir"
 
-    cat >"$sites_dir/$site_slug.env" <<EOF
+    # Per-site tunnel shared secret with 100% backward compatibility for existing legacy sites (H-16):
+    # - Brand-new sites default to a dedicated per-site secret unless --use-global-tunnel-secret is passed.
+    # - Existing legacy sites (without TUNNEL_SECRET_SCOPE=per-site) preserve their global secret across
+    #   WireGuard key rotations unless --rotate-tunnel-secret is explicitly passed.
+    local secret_scope="per-site" per_site_secret_file="$site_tunnel_secrets_dir/$site_slug.txt"
+    if [[ $use_global_secret == true ]]; then
+        secret_scope="global"
+        rm -f -- "$per_site_secret_file" "$caddy_site_secrets_dir/$site_slug.caddy"
+    elif [[ $rotate_tunnel_secret == true ]]; then
+        secret_scope="per-site"
+        rm -f -- "$per_site_secret_file"
+        ensure_secret_file "$per_site_secret_file" 24 >/dev/null
+    elif [[ -f $existing_env ]]; then
+        local prior_scope
+        prior_scope=$(read_kv "$existing_env" TUNNEL_SECRET_SCOPE)
+        if [[ $prior_scope == "per-site" || ( -s $per_site_secret_file && ! -L $per_site_secret_file ) ]]; then
+            secret_scope="per-site"
+            ensure_secret_file "$per_site_secret_file" 24 >/dev/null
+        else
+            secret_scope="global"
+        fi
+    else
+        secret_scope="per-site"
+        ensure_secret_file "$per_site_secret_file" 24 >/dev/null
+    fi
+
+    local key_expires_epoch=""
+    if [[ $no_mint_key != true ]]; then
+        local exp_secs
+        exp_secs=$(hs_expiration_to_seconds "$expire_in")
+        key_expires_epoch=$(( $(date -u +%s) + exp_secs ))
+    elif [[ -f $existing_env ]]; then
+        key_expires_epoch=$(read_kv "$existing_env" KEY_EXPIRES_EPOCH)
+    fi
+
+    cat >"$existing_env" <<EOF
 SITE_SLUG=$site_slug
 SITE_DISPLAY_NAME=$display_name
 WITH_TRUSTED_HEADERS=$with_trusted_headers
+TUNNEL_SECRET_SCOPE=$secret_scope
+KEY_EXPIRES_EPOCH=$key_expires_epoch
 EOF
-    chmod 0600 "$sites_dir/$site_slug.env"
+    chmod 0600 "$existing_env"
 
-    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers"
+    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers" "$secret_scope"
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
@@ -1135,6 +1878,7 @@ EOF
 Site Registered:          https://$site_slug.$hub_domain
 Practice Sandbox Tunnel:  https://$site_slug-sandbox.$hub_domain
 WireGuard MagicDNS Peer:  oscar-$site_slug.oscar.internal
+Tunnel Secret Scope:      $secret_scope
 ========================================================================
 EOF
     if [[ $no_mint_key != true ]]; then
@@ -1160,13 +1904,17 @@ EOF
         printf 'Existing WireGuard node preserved without minting a new enrollment key.\n'
     fi
     if [[ $with_trusted_headers == true ]]; then
+        local secret_hint="$secrets_dir/oscar-tunnel-shared-secret.txt"
+        if [[ $secret_scope == per-site ]]; then
+            secret_hint="$per_site_secret_file"
+        fi
         cat <<EOF
 
 3) Zero-Click Authentik Forward-Auth SSO (OSCAR -> Users & Access -> Sign-In & SSO Policy):
    Enable Trusted Tunnel Header SSO : ON
    Verified User Header             : X-Authentik-Username
    Verified Groups Header           : X-Authentik-Groups
-   Tunnel Shared Secret             : (see Hub UI or $secrets_dir/oscar-tunnel-shared-secret.txt)
+   Tunnel Shared Secret             : (see Hub UI or $secret_hint)
    External SSO Admin Console URL   : https://$hub_domain/
 ========================================================================
 EOF
@@ -1189,6 +1937,9 @@ cmd_remove_site() {
         esac
     done
     [[ -n $site_slug ]] || fail "Site slug is required."
+    if is_reserved_slug "$site_slug"; then
+        fail "Site slug '$site_slug' is reserved and cannot be removed."
+    fi
     valid_slug "$site_slug" || fail "Invalid site slug: $site_slug"
 
     if [[ $dry_run == true ]]; then
@@ -1197,7 +1948,12 @@ cmd_remove_site() {
         delete_headscale_nodes_by_hostname "oscar-$site_slug"
     fi
 
-    rm -f -- "$sites_dir/$site_slug.env" "$caddy_sites_dir/$site_slug.caddy" "$tokens_dir/$site_slug.key"
+    rm -f -- \
+        "$sites_dir/$site_slug.env" \
+        "$caddy_sites_dir/$site_slug.caddy" \
+        "$caddy_site_secrets_dir/$site_slug.caddy" \
+        "$site_tunnel_secrets_dir/$site_slug.txt" \
+        "$tokens_dir/$site_slug.key"
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
@@ -1236,6 +1992,9 @@ cmd_invite_user() {
 
     [[ -n $username ]] || fail "Username is required (e.g. ./oscar-hub.sh invite-user j.rivera --email j.rivera@example.org)."
     valid_username "$username" || fail "Invalid username: $username"
+    if [[ $username == akadmin || $username == ak-outpost-* ]]; then
+        fail "Protected bootstrap and outpost accounts cannot be modified via invite-user."
+    fi
     [[ -n $email ]] || fail "--email <user@org.tld> is required."
     valid_email "$email" || fail "Invalid email: $email"
     case $group in
@@ -1243,6 +2002,7 @@ cmd_invite_user() {
         *) fail "Invalid --group '$group' (use oscar-admins, oscar-operators, or oscar-viewers)." ;;
     esac
     [[ -n $display_name ]] || display_name="$username"
+    valid_display_name "$display_name" true || fail "Display name must be <= 100 chars without control characters or newlines."
 
     local hub_domain
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
@@ -1269,13 +2029,16 @@ cmd_invite_user() {
         return 0
     fi
 
-    local api_token recovery_url
-    api_token=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
-    recovery_url=$(python3 - "$hub_domain" "$api_token" "$username" "$email" "$display_name" "$group" <<'PY'
+    local recovery_url
+    # Pass token file path rather than raw API token in sys.argv (H-18)
+    recovery_url=$(python3 - "$hub_domain" "$secrets_dir/authentik-api-token.txt" "$username" "$email" "$display_name" "$group" <<'PY'
 import json, sys, urllib.error, urllib.parse, urllib.request
 
-hub_domain, token, username, email, display_name, group_name = sys.argv[1:7]
+hub_domain, token_file, username, email, display_name, group_name = sys.argv[1:7]
+with open(token_file, "r", encoding="utf-8") as tf:
+    token = tf.read().strip()
 base = f"https://auth.{hub_domain}/api/v3"
+oscar_group_names = ("oscar-admins", "oscar-operators", "oscar-viewers")
 
 def api(method, path, payload=None):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -1293,24 +2056,50 @@ def api(method, path, payload=None):
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else {}
 
-groups = api("GET", f"/core/groups/?name={urllib.parse.quote(group_name)}").get("results", [])
-if not groups:
+oscar_pks = {}
+for gname in oscar_group_names:
+    res = api("GET", f"/core/groups/?name={urllib.parse.quote(gname)}").get("results", [])
+    for item in res:
+        if item.get("name") == gname:
+            oscar_pks[gname] = item["pk"]
+            break
+
+group_pk = oscar_pks.get(group_name)
+if not group_pk:
     sys.exit(f"Authentik group '{group_name}' not found.")
-group_pk = groups[0]["pk"]
+oscar_pk_set = set(oscar_pks.values())
 
 users = api("GET", f"/core/users/?username={urllib.parse.quote(username)}").get("results", [])
 if users:
     user = users[0]
+    uname = str(user.get("username") or "").lower()
+    if uname == "akadmin" or uname.startswith("ak-outpost-") or user.get("type") == "service_account" or user.get("is_superuser"):
+        sys.exit("Refusing to modify protected superuser or service account via invite-user.")
     uid = user["pk"]
-    existing_groups = list(user.get("groups") or [])
-    if group_pk not in existing_groups:
-        existing_groups.append(group_pk)
+    prior_groups = list(user.get("groups") or [])
+    # Strip prior OSCAR role groups before assigning target group so demotions take effect (M-13)
+    kept_groups = [g for g in prior_groups if g not in oscar_pk_set]
+    kept_groups.append(group_pk)
     api("PATCH", f"/core/users/{uid}/", {
         "name": display_name,
         "email": email,
         "is_active": True,
-        "groups": existing_groups,
+        "groups": kept_groups,
     })
+    if set(prior_groups) != set(kept_groups):
+        try:
+            sess = api("GET", f"/core/authenticated_sessions/?user__username={urllib.parse.quote(uname)}&page_size=100")
+            for item in sess.get("results", []) if isinstance(sess, dict) else []:
+                if item.get("user") != uid:
+                    continue
+                suuid = item.get("uuid")
+                if suuid:
+                    try:
+                        api("DELETE", f"/core/authenticated_sessions/{suuid}/")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 else:
     user = api("POST", "/core/users/", {
         "username": username,
@@ -1410,50 +2199,97 @@ cmd_status() {
 cmd_backup() {
     require_initialized
     load_versions
-    local out_dir="$backups_dir"
+    local out_dir="$backups_dir" passphrase_file="" unencrypted="false"
     while (($# > 0)); do
         case $1 in
             --output) out_dir=${2:-}; shift 2 ;;
+            --passphrase-file|--key-file) passphrase_file=${2:-}; shift 2 ;;
+            --unencrypted) unencrypted="true"; shift ;;
             *) fail "Unknown option for backup: $1" ;;
         esac
     done
+    [[ ! -L $out_dir ]] || fail "Refusing to write backups into symlink directory: $out_dir"
     mkdir -p "$out_dir"
     chmod 0750 "$out_dir"
-    local ts work_dir archive_path
-    ts=$(date -u +%Y%m%dT%H%M%SZ)
-    work_dir=$(mktemp -d "$out_dir/.hub-backup-$ts.XXXXXX")
-    chmod 0700 "$work_dir"
-    archive_path="$out_dir/oscar-hub-backup-$ts.tar.gz"
 
-    if run_compose ps --status running --services 2>/dev/null | grep -Fxq authentik-postgres; then
-        info "Dumping Authentik PostgreSQL database..."
-        run_compose exec -T authentik-postgres pg_dump -U authentik -d authentik --clean --if-exists >"$work_dir/authentik.sql"
+    local ts work_dir payload_dir archive_path staged_archive
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    # Stage temporary backup files inside root-only state_dir (never inside backups_dir visible to hub-console)
+    work_dir=$(mktemp -d "$state_dir/.hub-backup-$ts.XXXXXX")
+    chmod 0700 "$work_dir"
+    _CLEANUP_PATHS+=("$work_dir")
+    payload_dir="$work_dir/payload"
+    mkdir -p "$payload_dir"
+    chmod 0700 "$payload_dir"
+
+    if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+        if run_compose ps --status running --services 2>/dev/null | grep -Fxq authentik-postgres; then
+            info "Dumping Authentik PostgreSQL database..."
+            run_compose exec -T authentik-postgres pg_dump -U authentik -d authentik --clean --if-exists >"$payload_dir/authentik.sql"
+        fi
+        if docker volume inspect oscar-hub_headscale_data >/dev/null 2>&1; then
+            info "Archiving Headscale state volume..."
+            docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+                -v oscar-hub_headscale_data:/src:ro \
+                -v "$payload_dir:/dst" \
+                "docker.io/library/postgres:$POSTGRES_VERSION" \
+                tar -C /src -czf /dst/headscale-data.tar.gz .
+        fi
     fi
-    if docker volume inspect oscar-hub_headscale_data >/dev/null 2>&1; then
-        info "Archiving Headscale state volume..."
-        docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            -v oscar-hub_headscale_data:/src:ro \
-            -v "$work_dir:/dst" \
-            "docker.io/library/postgres:$POSTGRES_VERSION" \
-            tar -C /src -czf /dst/headscale-data.tar.gz .
-    fi
-    tar -C "$state_dir" --exclude='./backups' --exclude='./console/data/jobs' -czf "$work_dir/state.tar.gz" .
-    tar -C "$work_dir" -czf "$archive_path" .
-    if [[ $(id -u) -eq 0 ]]; then
-        chown root:10003 "$out_dir" "$archive_path"
-        chmod 0640 "$archive_path"
+
+    # Exclude container-writable ./console (regenerated cleanly on restore) and ./backups (C-8)
+    tar -C "$state_dir" \
+        --exclude='./backups' \
+        --exclude='./console' \
+        --exclude='./.hub-backup-*' \
+        --exclude='./.hub-restore.*' \
+        --exclude='./.pre-versions.*' \
+        -czf "$payload_dir/state.tar.gz" .
+    tar -C "$payload_dir" -czf "$work_dir/bundle.tar.gz" .
+
+    if [[ $unencrypted != true ]]; then
+        command -v openssl >/dev/null 2>&1 || fail "openssl is required to create encrypted Hub backups (or pass --unencrypted for root-only CLI backup)."
+        local key_file="$passphrase_file"
+        if [[ -z $key_file ]]; then
+            ensure_secret_file "$secrets_dir/hub-backup-key.txt" 32 >/dev/null
+            key_file="$secrets_dir/hub-backup-key.txt"
+        fi
+        [[ -f $key_file && ! -L $key_file ]] || fail "Backup key/passphrase file does not exist or is a symlink: $key_file"
+        archive_path="$out_dir/oscar-hub-backup-$ts.tar.gz.enc"
+        staged_archive="$work_dir/archive.tar.gz.enc"
+        openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt \
+            -in "$work_dir/bundle.tar.gz" \
+            -out "$staged_archive" \
+            -pass "file:$key_file"
+        if [[ $(id -u) -eq 0 ]]; then
+            chown -h 0:10003 "$out_dir" "$staged_archive"
+            chmod 0640 "$staged_archive"
+        else
+            chmod 0600 "$staged_archive"
+        fi
+        mv -f -- "$staged_archive" "$archive_path"
+        info "Encrypted Hub backup written to $archive_path"
+        info "Disaster-recovery key file (store securely off-box): $key_file"
     else
-        chmod 0600 "$archive_path"
+        archive_path="$out_dir/oscar-hub-backup-$ts.tar.gz"
+        staged_archive="$work_dir/bundle.tar.gz"
+        if [[ $(id -u) -eq 0 ]]; then
+            chown -h 0:0 "$staged_archive"
+            chmod 0600 "$staged_archive"
+        else
+            chmod 0600 "$staged_archive"
+        fi
+        mv -f -- "$staged_archive" "$archive_path"
+        info "Unencrypted root-only Hub backup written to $archive_path (0600 root:root; not downloadable via web console)"
     fi
     rm -rf -- "$work_dir"
     LAST_BACKUP_ARCHIVE="$archive_path"
-    info "Hub backup written to $archive_path"
 }
 
 cmd_restore() {
     require_initialized
     load_versions
-    local archive="" no_safety_backup="false"
+    local archive="" no_safety_backup="false" passphrase_file=""
     if (($# > 0)) && [[ $1 != --* ]]; then
         archive=$1
         shift
@@ -1461,55 +2297,97 @@ cmd_restore() {
     while (($# > 0)); do
         case $1 in
             --no-safety-backup) no_safety_backup="true"; shift ;;
+            --passphrase-file|--key-file) passphrase_file=${2:-}; shift 2 ;;
             *) fail "Unknown option for restore: $1" ;;
         esac
     done
-    [[ -n $archive && -f $archive ]] || fail "Backup archive path is required and must exist."
+    [[ -n $archive && -f $archive && ! -L $archive ]] || fail "Backup archive path is required, must exist, and must not be a symlink."
 
-    local work_dir
+    local work_dir outer_tar extracted_dir
     work_dir=$(mktemp -d "$state_dir/.hub-restore.XXXXXX")
     chmod 0700 "$work_dir"
-    # shellcheck disable=SC2064
-    trap "rm -rf -- '$work_dir'" RETURN
+    _CLEANUP_PATHS+=("$work_dir")
+    extracted_dir="$work_dir/extracted"
+    mkdir -p "$extracted_dir"
+    chmod 0700 "$extracted_dir"
 
-    tar -xzf "$archive" -C "$work_dir"
-    [[ -f "$work_dir/state.tar.gz" ]] || fail "Invalid Hub backup archive: missing state.tar.gz"
+    if [[ $archive == *.enc ]]; then
+        command -v openssl >/dev/null 2>&1 || fail "openssl is required to decrypt $archive."
+        local key_file="$passphrase_file"
+        if [[ -z $key_file ]]; then
+            key_file="$secrets_dir/hub-backup-key.txt"
+        fi
+        [[ -f $key_file && ! -L $key_file ]] || fail "Backup decryption key file missing: $key_file (provide --passphrase-file <path>)."
+        outer_tar="$work_dir/decrypted.tar.gz"
+        openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+            -in "$archive" \
+            -out "$outer_tar" \
+            -pass "file:$key_file" || fail "Failed to decrypt Hub backup archive (wrong key/passphrase or corrupted file)."
+    else
+        outer_tar="$archive"
+    fi
+
+    # Pre-validate outer and inner tar archives before stopping services or extracting (C-8)
+    validate_tar_archive "$outer_tar" outer
+    safe_extract_tar_archive "$outer_tar" "$extracted_dir" outer
+    [[ -f "$extracted_dir/state.tar.gz" && ! -L "$extracted_dir/state.tar.gz" ]] || fail "Invalid Hub backup archive: missing state.tar.gz"
+    validate_tar_archive "$extracted_dir/state.tar.gz" state
+    if [[ -f "$extracted_dir/headscale-data.tar.gz" ]]; then
+        validate_tar_archive "$extracted_dir/headscale-data.tar.gz" volume
+    fi
 
     if [[ $no_safety_backup != true ]]; then
         info "Creating automatic pre-restore emergency snapshot..."
         cmd_backup
     fi
 
-    info "Stopping Authentik and Headscale services for consistent restore..."
-    run_compose stop authentik-worker authentik-server headscale hub-tailscale >/dev/null 2>&1 || true
+    info "Stopping Hub Console, Caddy, Authentik, and Headscale services for consistent restore..."
+    if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+        run_compose stop hub-console caddy authentik-worker authentik-server headscale hub-tailscale >/dev/null 2>&1 || true
+    fi
 
-    info "Restoring Hub state directory (preserving backups and live job logs)..."
-    tar -xzf "$work_dir/state.tar.gz" -C "$state_dir"
+    info "Restoring Hub state directory (O_NOFOLLOW extraction; excluding container-writable console/data & backups)..."
+    safe_extract_tar_archive "$extracted_dir/state.tar.gz" "$state_dir" state
 
-    if [[ -f "$work_dir/headscale-data.tar.gz" ]] && docker volume inspect oscar-hub_headscale_data >/dev/null 2>&1; then
+    # Re-apply canonical permissions on restored directories & unprivileged tunnel state
+    chmod 0700 "$state_dir" "$secrets_dir" "$site_tunnel_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir" "$caddy_site_secrets_dir" 2>/dev/null || true
+    chmod 0755 "$headscale_cfg_dir" "$caddy_dir" "$caddy_sites_dir" "$portal_dir" 2>/dev/null || true
+    chmod 0644 "$headscale_cfg_dir/config.yaml" "$headscale_cfg_dir/acl.hujson" 2>/dev/null || true
+    if [[ $(id -u) -eq 0 ]]; then
+        chown -R 10002:10002 "$ts_state_dir" 2>/dev/null || true
+        if [[ -f "$secrets_dir/hub-tailscale-auth-key.txt" && ! -L "$secrets_dir/hub-tailscale-auth-key.txt" ]]; then
+            chown -h 10002:10002 "$secrets_dir/hub-tailscale-auth-key.txt"
+            chmod 0400 "$secrets_dir/hub-tailscale-auth-key.txt"
+        fi
+    fi
+
+    if [[ -f "$extracted_dir/headscale-data.tar.gz" ]] && command -v docker >/dev/null 2>&1 && docker volume inspect oscar-hub_headscale_data >/dev/null 2>&1; then
         info "Restoring Headscale state volume..."
         docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
             -v oscar-hub_headscale_data:/dst \
-            -v "$work_dir:/src:ro" \
+            -v "$extracted_dir:/src:ro" \
             "docker.io/library/postgres:$POSTGRES_VERSION" \
-            sh -ec 'rm -rf /dst/* /dst/.[!.]* /dst/..?* 2>/dev/null || true; tar -xzf /src/headscale-data.tar.gz -C /dst'
+            sh -ec 'rm -rf /dst/* /dst/.[!.]* /dst/..?* 2>/dev/null || true; tar -oxzf /src/headscale-data.tar.gz -C /dst'
     fi
 
-    if [[ -f "$work_dir/authentik.sql" ]]; then
+    if [[ -f "$extracted_dir/authentik.sql" ]] && command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
         info "Restoring Authentik PostgreSQL database..."
         run_compose up --detach --wait authentik-postgres
-        run_compose exec -T authentik-postgres psql -v ON_ERROR_STOP=1 -U authentik -d authentik <"$work_dir/authentik.sql" >/dev/null
+        run_compose exec -T authentik-postgres psql -v ON_ERROR_STOP=1 -U authentik -d authentik <"$extracted_dir/authentik.sql" >/dev/null
     fi
 
     load_versions
+    render_authentik_blueprint
     write_compose_env
     render_all_site_caddyfiles
     render_portal_html
     sync_console_runtime_files
 
-    info "Restarting full Hub stack with healthchecks..."
-    run_compose up --build --detach --wait --remove-orphans
-    reload_caddy_if_running "false"
+    if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]] && [[ ${OSCAR_HUB_RESTORE_SKIP_DOCKER:-0} != 1 ]]; then
+        info "Restarting full Hub stack with healthchecks..."
+        run_compose up --build --detach --wait --remove-orphans
+        reload_caddy_if_running "false"
+    fi
     publish_host_status
     info "Hub restore completed cleanly from $archive."
 }
@@ -1543,13 +2421,40 @@ PY
     printf '  sudo ./oscar-hub.sh upgrade --pull\n'
 }
 
+verify_git_target_signature() {
+    local target_ref=$1
+    local signers_file="${OSCAR_HUB_GIT_ALLOWED_SIGNERS:-$state_dir/trusted-git-signers}"
+    local git_sig_opts=()
+    if [[ -f $signers_file && ! -L $signers_file ]]; then
+        git_sig_opts=(-c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$signers_file")
+    fi
+
+    if git -C "$repo_root" "${git_sig_opts[@]}" verify-commit "$target_ref" >/dev/null 2>&1; then
+        info "Verified cryptographic git commit signature on $target_ref."
+        return 0
+    fi
+
+    local tag
+    while IFS= read -r tag; do
+        [[ -n $tag ]] || continue
+        if git -C "$repo_root" "${git_sig_opts[@]}" verify-tag "$tag" >/dev/null 2>&1; then
+            info "Verified cryptographic git tag signature '$tag' on $target_ref."
+            return 0
+        fi
+    done < <(git -C "$repo_root" tag --points-at "$target_ref" 2>/dev/null || true)
+
+    return 1
+}
+
 cmd_upgrade() {
     require_initialized
+    verify_repo_ownership_when_root
     load_versions
-    local skip_backup="false" dry_run="false" do_pull="false" allow_major_pg="false"
+    local skip_backup="false" dry_run="false" do_pull="false" allow_major_pg="false" allow_unsigned="false"
     while (($# > 0)); do
         case $1 in
             --pull) do_pull="true"; shift ;;
+            --allow-unsigned) allow_unsigned="true"; shift ;;
             --skip-backup) skip_backup="true"; shift ;;
             --allow-major-postgres) allow_major_pg="true"; shift ;;
             --dry-run) dry_run="true"; shift ;;
@@ -1560,8 +2465,7 @@ cmd_upgrade() {
     local pre_versions_copy pre_commit=""
     pre_versions_copy=$(mktemp "$state_dir/.pre-versions.XXXXXX")
     cp -f -- "$versions_file" "$pre_versions_copy"
-    # shellcheck disable=SC2064
-    trap "rm -f -- '$pre_versions_copy'" RETURN
+    _CLEANUP_PATHS+=("$pre_versions_copy")
 
     if [[ $do_pull == true && $dry_run != true ]]; then
         command -v git >/dev/null 2>&1 || fail "git is required for upgrade --pull."
@@ -1570,8 +2474,20 @@ cmd_upgrade() {
             fail "Repository at $repo_root has uncommitted tracked changes; aborting --pull."
         fi
         info "Fetching latest tested ORNL Federation Hub release..."
-        git -C "$repo_root" fetch --prune origin
-        git -C "$repo_root" pull --ff-only
+        git -C "$repo_root" fetch --prune --tags origin
+        local target_ref
+        target_ref=$(git -C "$repo_root" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || printf 'origin/main')
+        if ! git -C "$repo_root" merge-base --is-ancestor HEAD "$target_ref" >/dev/null 2>&1; then
+            fail "Repository at $repo_root cannot fast-forward to $target_ref; aborting --pull."
+        fi
+        if [[ $allow_unsigned != true ]]; then
+            if ! verify_git_target_signature "$target_ref"; then
+                fail "Cryptographic git signature verification failed for '$target_ref' before pulling code as root. Configure trusted signing keys in $state_dir/trusted-git-signers (SSH) or root's GPG keyring, or pass --allow-unsigned explicitly after auditing the diff."
+            fi
+        else
+            info "WARNING: --allow-unsigned break-glass flag specified; bypassing git signature verification."
+        fi
+        git -C "$repo_root" merge --ff-only "$target_ref"
         load_versions
     fi
 
@@ -1588,6 +2504,7 @@ cmd_upgrade() {
         fail "Pre-flight breaking-change guard blocked this upgrade before modifying any running containers."
     fi
 
+    render_authentik_blueprint
     write_compose_env
     render_all_site_caddyfiles
     render_portal_html

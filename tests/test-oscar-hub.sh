@@ -28,6 +28,14 @@ assert_contains() {
     }
 }
 
+assert_not_contains() {
+    local file=$1 pattern=$2
+    if grep -Fq -- "$pattern" "$file"; then
+        printf 'FAIL: %s must NOT contain %s\n' "$file" "$pattern" >&2
+        exit 1
+    fi
+}
+
 printf '1. Testing Docker Compose ZTNA init (--dry-run) lifecycle...\n'
 state_a="$tmp_root/state-hub"
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" init \
@@ -42,6 +50,13 @@ assert_file_mode "$state_a/secrets/oidc-client-secret.txt" 600
 assert_file_mode "$state_a/secrets/oscar-tunnel-shared-secret.txt" 600
 assert_file_mode "$state_a/secrets/authentik-api-token.txt" 600
 assert_file_mode "$state_a/secrets/hub-console-internal-secret.txt" 600
+assert_file_mode "$state_a/secrets/hub-backup-key.txt" 600
+
+# Ensure hub-backup-key.txt is NEVER mirrored into hub-console secrets (H-13)
+[[ ! -e "$state_a/console/secrets/hub-backup-key.txt" ]] || {
+    printf 'FAIL: hub-backup-key.txt must never be mirrored into console/secrets\n' >&2
+    exit 1
+}
 
 assert_contains "$state_a/headscale/config/config.yaml" "server_url: https://vpn.hub.example.org"
 assert_contains "$state_a/headscale/config/config.yaml" "ipv4: 198.51.100.10"
@@ -56,16 +71,22 @@ assert_contains "$state_a/rendered/oscar-federation.yaml" "name: oscar-viewers"
 assert_contains "$state_a/rendered/oscar-federation.yaml" "mode: forward_domain"
 assert_contains "$state_a/rendered/oscar-federation.yaml" "cookie_domain: \"hub.example.org\""
 assert_contains "$state_a/rendered/oscar-federation.yaml" "managed: goauthentik.io/outposts/embedded"
-assert_contains "$state_a/rendered/oscar-federation.yaml" 'https://[a-z0-9-]+\.hub\.example\.org/login/oidc/callback'
+assert_contains "$state_a/rendered/oscar-federation.yaml" "target: !KeyOf app-oscar-federation"
+assert_contains "$state_a/rendered/oscar-federation.yaml" "user_verification: required"
+assert_contains "$state_a/rendered/oscar-federation.yaml" "webauthn_user_verification: required"
+assert_contains "$state_a/rendered/oscar-federation.yaml" '(?![a-z0-9-]+-sandbox\.)'
+assert_contains "$state_a/rendered/oscar-federation.yaml" 'hub\.example\.org/login/oidc/callback$'
 
 assert_contains "$state_a/caddy/Caddyfile" "vpn.hub.example.org"
 assert_contains "$state_a/caddy/Caddyfile" "auth.hub.example.org"
 assert_contains "$state_a/caddy/Caddyfile" "uri /outpost.goauthentik.io/auth/caddy"
+assert_contains "$state_a/caddy/Caddyfile" "handle /outpost.goauthentik.io/auth/*"
 assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Oscar-Tunnel-Secret"
 assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Hub-Internal-Secret"
 assert_contains "$state_a/caddy/Caddyfile" "reverse_proxy http://hub-console:8090"
+assert_not_contains "$state_a/caddy/Caddyfile" "trusted_proxies private_ranges"
 
-printf '2. Testing add-site, portal rendering, invite-user, status, upgrade, and remove-site...\n'
+printf '2. Testing add-site (per-site secret + legacy fallback), portal XSS safety, invite-user, status, upgrade, and remove-site...\n'
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site north-gate \
     --display-name "North Gate Portal" \
     --expire-in 24h \
@@ -73,32 +94,64 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site north-gat
 
 assert_file_mode "$state_a/sites/north-gate.env" 600
 assert_file_mode "$state_a/tokens/north-gate.key" 600
+assert_file_mode "$state_a/secrets/site-tunnel-secrets/north-gate.txt" 600
+assert_file_mode "$state_a/caddy/site-secrets/north-gate.caddy" 600
+assert_contains "$state_a/sites/north-gate.env" "TUNNEL_SECRET_SCOPE=per-site"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "north-gate.hub.example.org"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "north-gate-sandbox.hub.example.org"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "network_proxy url socks5://hub-tailscale:1055"
-# shellcheck disable=SC2016
-assert_contains "$state_a/caddy/sites/north-gate.caddy" 'header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "import /etc/caddy/site-secrets/north-gate.caddy"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "oscar-north-gate.oscar.internal:443"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "oscar-north-gate.oscar.internal:18444"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "import oscar_reject_unsafe_paths"
+assert_not_contains "$state_a/caddy/sites/north-gate.caddy" 'Access-Control-Allow-Credentials "true"'
 assert_contains "$state_a/portal/index.html" "North Gate Portal"
 assert_contains "$state_a/portal/index.html" "https://north-gate.hub.example.org/video-guides/index.html#34-start-training-sandbox-and-academy"
 
-# Ensure no raw secret value leaks into site .caddy files
+# Ensure no raw secret value (global OR per-site) leaks into 0644 site .caddy files
 raw_secret=$(tr -d '\r\n' <"$state_a/secrets/oscar-tunnel-shared-secret.txt")
-if grep -Fq -- "$raw_secret" "$state_a/caddy/sites/north-gate.caddy"; then
-    printf 'FAIL: raw tunnel secret leaked into north-gate.caddy\n' >&2
-    exit 1
-fi
+raw_site_secret=$(tr -d '\r\n' <"$state_a/secrets/site-tunnel-secrets/north-gate.txt")
+assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "$raw_secret"
+assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "$raw_site_secret"
+
+# Legacy site compatibility: pre-existing site without TUNNEL_SECRET_SCOPE keeps global secret across key rotation (H-16)
+cat >"$state_a/sites/legacy-site.env" <<'EOF'
+SITE_SLUG=legacy-site
+SITE_DISPLAY_NAME=Legacy Gate \x3cscript\x3ealert(1)\x3c/script\x3e
+WITH_TRUSTED_HEADERS=true
+EOF
+chmod 0600 "$state_a/sites/legacy-site.env"
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site legacy-site \
+    --display-name 'Legacy Gate \x3cscript\x3ealert(1)\x3c/script\x3e' \
+    --expire-in 24h \
+    --dry-run >/dev/null
+# shellcheck disable=SC2016
+assert_contains "$state_a/caddy/sites/legacy-site.caddy" 'header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
+assert_contains "$state_a/sites/legacy-site.env" "TUNNEL_SECRET_SCOPE=global"
+# M-15: portal HTML must NOT decode \x3c into raw <script>
+assert_not_contains "$state_a/portal/index.html" "<script>alert(1)</script>"
+assert_contains "$state_a/portal/index.html" '\x3cscript\x3e'
 
 if command -v docker >/dev/null 2>&1; then
-    printf '3. Validating Docker Compose schema, Caddyfile syntax, and Headscale config...\n'
+    printf '3. Validating Docker Compose schema, segmented networks, Caddyfile syntax & live Caddy enforcement...\n'
     docker compose --project-name oscar-hub-test \
         --env-file "$state_a/compose.env" \
         --file "$repo_root/compose.yaml" \
         config -q
 
-    # Validate rendered Caddyfile + site snippets directly with official pinned Caddy image
-    # (Skip only if image pull is unavailable in offline test environments)
+    # Verify compose config fails closed when HUB_CONSOLE_INTERNAL_SECRET is empty (C-9)
+    empty_env="$tmp_root/empty-secret.env"
+    grep -v '^HUB_CONSOLE_INTERNAL_SECRET=' "$state_a/compose.env" >"$empty_env"
+    printf 'HUB_CONSOLE_INTERNAL_SECRET=\n' >>"$empty_env"
+    if docker compose --project-name oscar-hub-test \
+        --env-file "$empty_env" \
+        --file "$repo_root/compose.yaml" \
+        config -q >/dev/null 2>&1; then
+        printf 'FAIL: compose.yaml must fail closed when HUB_CONSOLE_INTERNAL_SECRET is empty\n' >&2
+        exit 1
+    fi
+
+    # Validate rendered Caddyfile + site snippets + per-site secret imports directly with official pinned Caddy image
     caddy_tag=$(awk -F= '$1 == "CADDY_VERSION" { print $2 }' "$repo_root/versions.env")
     if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
         docker run --rm \
@@ -106,8 +159,95 @@ if command -v docker >/dev/null 2>&1; then
             -e HUB_CONSOLE_INTERNAL_SECRET=test-console-secret-placeholder \
             -v "$state_a/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
             -v "$state_a/caddy/sites:/etc/caddy/sites:ro" \
+            -v "$state_a/caddy/site-secrets:/etc/caddy/site-secrets:ro" \
             "docker.io/library/caddy:${caddy_tag}" \
             caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+
+        # Live Caddy behavioral verification for H-14, H-15, M-14 (isolated ephemeral container)
+        live_caddy_cfg="$tmp_root/live-caddy-test.Caddyfile"
+        cat >"$live_caddy_cfg" <<'EOF'
+{
+	auto_https off
+	admin off
+}
+(oscar_reject_unsafe_paths) {
+	@unsafe_path expression `{http.request.orig_uri}.split("?")[0].matches("(?i)(;|\\.\\.|%2e|%2f|%3b|%5c|\\\\)") || {http.request.uri.path}.matches("(?i)(;|\\.\\.|%2e|%2f|%3b|%5c|\\\\)")`
+	handle @unsafe_path {
+		respond "Bad Request" 400
+	}
+}
+:18080 {
+	@hub_cors_preflight {
+		method OPTIONS
+		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
+		header_regexp fed_origin Origin ^https://[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\.hub\.example\.org$
+		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|[a-z0-9-]+-sandbox)\.hub\.example\.org$
+	}
+	@federation_bearer {
+		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
+		header_regexp fed_auth Authorization ^Bearer[[:space:]]+oscar_fed_[A-Za-z0-9_-]{16,256}$
+	}
+	route {
+		import oscar_reject_unsafe_paths
+		handle /outpost.goauthentik.io/auth/* {
+			respond 404
+		}
+		handle @hub_cors_preflight {
+			header Access-Control-Allow-Origin "{http.request.header.Origin}"
+			header -Access-Control-Allow-Credentials
+			header Vary "Origin"
+			respond "" 204
+		}
+		handle @federation_bearer {
+			respond "BEARER_OK" 200
+		}
+		handle {
+			respond "FORWARD_AUTH_REQUIRED" 401
+		}
+	}
+}
+EOF
+        # shellcheck disable=SC2016
+        docker run --rm \
+            -v "$live_caddy_cfg:/etc/caddy/Caddyfile:ro" \
+            "docker.io/library/caddy:${caddy_tag}" \
+            sh -ec '
+caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/tmp/c.log 2>&1 &
+pid=$!
+trap "kill $pid 2>/dev/null || true" EXIT
+sleep 1
+check_status() {
+  out=$(wget -qS -O - "$@" 2>&1 || true)
+  code=$(printf "%s\n" "$out" | grep -oE "HTTP/[0-9.]+ [0-9]+" | tail -n 1 | awk "{print \$2}")
+  printf "%s" "$code"
+}
+# Path traversal / semicolon tricks MUST return 400 BEFORE @federation_bearer
+for p in "/sensorhub/api/..;foo/admin" "/sensorhub/api/%2e%2e/users" "/sensorhub/api/a%2fb" "/sensorhub/api/x%3by" "/sensorhub/api/x;y"; do
+  c=$(check_status --header="Authorization: Bearer oscar_fed_0123456789abcdef0123" "http://127.0.0.1:18080${p}")
+  [ "$c" = "400" ] || { echo "FAIL: expected 400 for $p got $c" >&2; exit 1; }
+done
+# Short dummy oscar_fed_ header MUST NOT bypass forward-auth
+c=$(check_status --header="Authorization: Bearer oscar_fed_" "http://127.0.0.1:18080/sensorhub/api/systems")
+[ "$c" = "401" ] || { echo "FAIL: dummy bearer should not match, got $c" >&2; exit 1; }
+# Valid >=16 char oscar_fed_ token matches @federation_bearer
+c=$(check_status --header="Authorization: Bearer oscar_fed_0123456789abcdef0123" "http://127.0.0.1:18080/sensorhub/api/systems")
+[ "$c" = "200" ] || { echo "FAIL: valid bearer should match, got $c" >&2; exit 1; }
+# External /outpost.goauthentik.io/auth/* MUST return 404
+c=$(check_status "http://127.0.0.1:18080/outpost.goauthentik.io/auth/caddy")
+[ "$c" = "404" ] || { echo "FAIL: outpost auth endpoint should return 404, got $c" >&2; exit 1; }
+# H-14: CORS preflight allowed for valid site origin WITHOUT Access-Control-Allow-Credentials
+cors_ok=$(printf "OPTIONS /sensorhub/api/systems HTTP/1.1\r\nHost: north-gate.hub.example.org\r\nOrigin: https://hq.hub.example.org\r\nConnection: close\r\n\r\n" | nc 127.0.0.1 18080)
+printf "%s" "$cors_ok" | grep -q "HTTP/1.1 204" || { echo "FAIL: expected 204 for valid federation CORS preflight" >&2; exit 1; }
+printf "%s" "$cors_ok" | grep -iq "Access-Control-Allow-Origin: https://hq.hub.example.org" || { echo "FAIL: missing ACAO for valid site origin" >&2; exit 1; }
+if printf "%s" "$cors_ok" | grep -iq "Access-Control-Allow-Credentials"; then
+  echo "FAIL: Access-Control-Allow-Credentials must NOT be set on federation CORS preflight" >&2; exit 1
+fi
+# H-14: Sandbox and control-plane origins MUST NOT match CORS preflight
+for bad_orig in "https://hq-sandbox.hub.example.org" "https://auth.hub.example.org" "https://vpn.hub.example.org" "https://portal.hub.example.org"; do
+  cors_bad=$(printf "OPTIONS /sensorhub/api/systems HTTP/1.1\r\nHost: north-gate.hub.example.org\r\nOrigin: %s\r\nConnection: close\r\n\r\n" "$bad_orig" | nc 127.0.0.1 18080)
+  printf "%s" "$cors_bad" | grep -q "HTTP/1.1 401" || { echo "FAIL: expected 401 for excluded origin $bad_orig" >&2; exit 1; }
+done
+'
     fi
 fi
 
@@ -117,7 +257,7 @@ invite_out=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" invit
     --name "Jordan Rivera" \
     --dry-run)
 grep -Fq -- "https://auth.hub.example.org/if/flow/oscar-passkey-onboarding/" <<<"$invite_out"
-grep -Fq -- "https://north-gate.hub.example.org/video-guides/index.html#34-start-training-sandbox-and-academy" <<<"$invite_out"
+grep -Fq -- "/video-guides/index.html#34-start-training-sandbox-and-academy" <<<"$invite_out"
 
 status_out=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" status)
 grep -Fq -- "https://north-gate.hub.example.org" <<<"$status_out"
@@ -125,19 +265,198 @@ grep -Fq -- "https://north-gate-sandbox.hub.example.org" <<<"$status_out"
 
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" apply-acl --dry-run >/dev/null
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" upgrade --dry-run >/dev/null
-OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-site north-gate --dry-run >/dev/null
-[[ ! -e "$state_a/sites/north-gate.env" && ! -e "$state_a/caddy/sites/north-gate.caddy" && ! -e "$state_a/tokens/north-gate.key" ]] || {
-    printf 'FAIL: remove-site left residual site, caddy, or key files\n' >&2
+
+printf '4. Testing C-7 (agent-tick jobId validation & symlink safety), L-11 (expired key cleanup), and H-17 (Headscale node guard)...\n'
+canary_file="$tmp_root/canary.txt"
+printf 'UNTOUCHED\n' >"$canary_file"
+# Plant symlink in queue/ (must be unlinked, never read)
+ln -s "$canary_file" "$state_a/console/data/queue/20261130T000000Z-aaaaaaaaaaaa.request.json"
+# Plant invalid traversal jobId in queue/ (must be rejected)
+cat >"$state_a/console/data/queue/20261130T000001Z-bbbbbbbbbbbb.request.json" <<'EOF'
+{"jobId":"../../escape","action":"refresh-status","params":{},"requestedBy":"admin","createdAt":"2026-11-30T00:00:01Z"}
+EOF
+# Plant valid jobId whose target result.json is a symlink pointing to canary_file!
+valid_jid="20261130T000002Z-cccccccccccc"
+ln -s "$canary_file" "$state_a/console/data/jobs/${valid_jid}.result.json"
+cat >"$state_a/console/data/queue/${valid_jid}.request.json" <<EOF
+{"jobId":"${valid_jid}","action":"refresh-status","params":{},"requestedBy":"admin","createdAt":"2026-11-30T00:00:02Z"}
+EOF
+# Plant an expired site key to verify L-11 auto-pruning
+printf 'stale-expired-key\n' >"$state_a/tokens/expired-site.key"
+cat >"$state_a/sites/expired-site.env" <<'EOF'
+SITE_SLUG=expired-site
+SITE_DISPLAY_NAME=Expired Site
+WITH_TRUSTED_HEADERS=true
+TUNNEL_SECRET_SCOPE=global
+KEY_EXPIRES_EPOCH=1000
+EOF
+
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" agent-tick >/dev/null 2>&1
+[[ $(cat "$canary_file") == "UNTOUCHED" ]] || {
+    printf 'FAIL: C-7 symlink attack modified canary_file!\n' >&2
+    exit 1
+}
+[[ ! -L "$state_a/console/data/jobs/${valid_jid}.result.json" && -f "$state_a/console/data/jobs/${valid_jid}.result.json" ]] || {
+    printf 'FAIL: C-7 result.json symlink was not atomically replaced with a regular file\n' >&2
+    exit 1
+}
+[[ ! -e "$state_a/console/escape.result.json" && ! -e "$tmp_root/escape.result.json" ]] || {
+    printf 'FAIL: C-7 traversal jobId created file outside jobs/\n' >&2
+    exit 1
+}
+[[ ! -e "$state_a/tokens/expired-site.key" ]] || {
+    printf 'FAIL: L-11 expired site key was not pruned by agent-tick\n' >&2
+    exit 1
+}
+rm -f -- "$state_a/sites/expired-site.env"
+
+# H-17: verify Headscale deletion filter NEVER selects hub-gateway or non-oscar-site nodes
+hs_filter_out=$(python3 - "$repo_root/oscar-hub.sh" <<'PY'
+import json, subprocess, sys
+nodes = [
+    {"id": 1, "name": "oscar-hub-gateway", "forced_tags": ["tag:oscar-hub-gateway"], "user": {"name": "oscar-hub"}},
+    {"id": 2, "name": "oscar-hub-gateway", "forced_tags": ["tag:oscar-site"], "user": {"name": "oscar-sites"}},
+    {"id": 3, "name": "oscar-north-gate", "forced_tags": ["tag:oscar-hub-gateway"], "user": {"name": "oscar-hub"}},
+    {"id": 4, "name": "oscar-north-gate", "forced_tags": ["tag:oscar-site"], "user": {"name": "oscar-sites"}},
+]
+cmd = (
+    'source <(sed -n "/^select_deletable_site_headscale_nodes()/,/^}/p" "$1"); '
+    'printf "GW=%s\\n" "$(select_deletable_site_headscale_nodes "$2" "oscar-hub-gateway")"; '
+    'printf "NG=%s\\n" "$(select_deletable_site_headscale_nodes "$2" "oscar-north-gate")"'
+)
+res = subprocess.run(["bash", "-c", cmd, "_", sys.argv[1], json.dumps(nodes)], capture_output=True, text=True, check=True)
+print(res.stdout.strip())
+PY
+)
+[[ $hs_filter_out == $'GW=\nNG=4' ]] || {
+    printf 'FAIL: H-17 Headscale node filter output unexpected: %s\n' "$hs_filter_out" >&2
     exit 1
 }
 
-printf '4. Testing input validation fail-closed behavior...\n'
-if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site "../bad" --dry-run >/dev/null 2>&1; then
-    printf 'FAIL: invalid site slug should have been rejected\n' >&2
+printf '5. Testing C-8 & H-13 (encrypted backup, console/data exclusion, safe restore, tar symlink/traversal rejection)...\n'
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" backup >/dev/null
+enc_backups=("$state_a/backups"/oscar-hub-backup-*.tar.gz.enc)
+enc_backup=${enc_backups[0]}
+[[ -f $enc_backup ]] || { printf 'FAIL: encrypted backup .tar.gz.enc was not created\n' >&2; exit 1; }
+
+# Decrypt and verify state.tar.gz excludes ./console and ./backups
+dec_dir="$tmp_root/dec-verify"
+mkdir -p "$dec_dir"
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+    -in "$enc_backup" -out "$dec_dir/bundle.tar.gz" -pass "file:$state_a/secrets/hub-backup-key.txt"
+tar -xzf "$dec_dir/bundle.tar.gz" -C "$dec_dir"
+if tar -tzf "$dec_dir/state.tar.gz" | grep -Eq '^\./(console|backups)(/|$)'; then
+    printf 'FAIL: C-8 state.tar.gz must exclude ./console and ./backups\n' >&2
     exit 1
 fi
+
+# Verify encrypted restore round-trip works cleanly (offline without docker restart)
+OSCAR_HUB_STATE_DIR="$state_a" OSCAR_HUB_RESTORE_SKIP_DOCKER=1 \
+    bash "$repo_root/oscar-hub.sh" restore "$enc_backup" --no-safety-backup >/dev/null
+
+# Verify restore REJECTS malicious tarballs (symlink, hardlink, .. traversal, absolute path)
+for attack in symlink hardlink traversal abspath; do
+    evil_tar="$tmp_root/evil-${attack}.tar.gz"
+    python3 - "$evil_tar" "$attack" <<'PY'
+import io, sys, tarfile
+
+out_path, attack = sys.argv[1:3]
+inner_buf = io.BytesIO()
+with tarfile.open(fileobj=inner_buf, mode="w:gz") as tf:
+    if attack == "symlink":
+        ti = tarfile.TarInfo("evil-link")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc/passwd"
+        tf.addfile(ti)
+    elif attack == "hardlink":
+        ti = tarfile.TarInfo("evil-hard")
+        ti.type = tarfile.LNKTYPE
+        ti.linkname = "/etc/passwd"
+        tf.addfile(ti)
+    elif attack == "traversal":
+        ti = tarfile.TarInfo("../escaped.txt")
+        data = b"pwn"
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+    elif attack == "abspath":
+        ti = tarfile.TarInfo("/tmp/abs-evil.txt")
+        data = b"pwn"
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+inner_bytes = inner_buf.getvalue()
+
+with tarfile.open(out_path, mode="w:gz") as outer:
+    ti = tarfile.TarInfo("state.tar.gz")
+    ti.size = len(inner_bytes)
+    outer.addfile(ti, io.BytesIO(inner_bytes))
+PY
+    if OSCAR_HUB_STATE_DIR="$state_a" OSCAR_HUB_RESTORE_SKIP_DOCKER=1 \
+        bash "$repo_root/oscar-hub.sh" restore "$evil_tar" --no-safety-backup >/dev/null 2>&1; then
+        printf 'FAIL: C-8 restore should have rejected malicious %s tar archive\n' "$attack" >&2
+        exit 1
+    fi
+done
+
+printf '6. Testing H-18 (root repo ownership guard & signed git pull guard)...\n'
+if [[ $(id -u) -ne 0 ]]; then
+    if OSCAR_HUB_STATE_DIR="$state_a" OSCAR_HUB_VERIFY_REPO_OWNERSHIP_FORCE=1 \
+        bash "$repo_root/oscar-hub.sh" upgrade --dry-run >/dev/null 2>&1; then
+        printf 'FAIL: H-18 repo ownership guard should fail when repo is not owned by root\n' >&2
+        exit 1
+    fi
+fi
+
+# Verify upgrade --pull blocks unsigned commits by default (isolated temp repo)
+git_origin="$tmp_root/origin.git"
+git_clone="$tmp_root/clone"
+git init --bare "$git_origin" >/dev/null 2>&1
+git clone "$git_origin" "$git_clone" >/dev/null 2>&1
+cp -a "$repo_root/oscar-hub.sh" "$repo_root/compose.yaml" "$repo_root/versions.env" \
+    "$repo_root/templates" "$repo_root/blueprints" "$repo_root/console" "$git_clone/"
+git -C "$git_clone" config user.email "test@example.org"
+git -C "$git_clone" config user.name "Test"
+git -C "$git_clone" add -A
+git -C "$git_clone" commit --no-gpg-sign -m "initial" >/dev/null 2>&1
+git -C "$git_clone" push origin HEAD:main >/dev/null 2>&1
+git -C "$git_clone" branch -M main
+git -C "$git_clone" branch --set-upstream-to=origin/main main >/dev/null 2>&1
+git_state="$tmp_root/git-state"
+OSCAR_HUB_STATE_DIR="$git_state" bash "$git_clone/oscar-hub.sh" init --domain git.example.org --dry-run >/dev/null
+if OSCAR_HUB_STATE_DIR="$git_state" bash "$git_clone/oscar-hub.sh" upgrade --pull --skip-backup >/dev/null 2>&1; then
+    printf 'FAIL: H-18 upgrade --pull must fail closed on unsigned commit without --allow-unsigned\n' >&2
+    exit 1
+fi
+
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-site north-gate --dry-run >/dev/null
+[[ ! -e "$state_a/sites/north-gate.env" && ! -e "$state_a/caddy/sites/north-gate.caddy" \
+    && ! -e "$state_a/caddy/site-secrets/north-gate.caddy" \
+    && ! -e "$state_a/secrets/site-tunnel-secrets/north-gate.txt" \
+    && ! -e "$state_a/tokens/north-gate.key" ]] || {
+    printf 'FAIL: remove-site left residual site, caddy, per-site secret, or key files\n' >&2
+    exit 1
+}
+
+printf '7. Testing input validation & reserved-slug fail-closed behavior (H-17, M-13)...\n'
+for bad_slug in "../bad" "hub-gateway" "oscar-hub-gateway" "auth" "vpn" "portal" "console" "api" "www" "foo-sandbox"; do
+    if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site "$bad_slug" --dry-run >/dev/null 2>&1; then
+        printf 'FAIL: add-site should have rejected slug: %s\n' "$bad_slug" >&2
+        exit 1
+    fi
+    if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-site "$bad_slug" --dry-run >/dev/null 2>&1; then
+        printf 'FAIL: remove-site should have rejected slug: %s\n' "$bad_slug" >&2
+        exit 1
+    fi
+done
 if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" invite-user jsmith --email jsmith@example.org --group root --dry-run >/dev/null 2>&1; then
     printf 'FAIL: invalid group should have been rejected\n' >&2
+    exit 1
+fi
+if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" invite-user akadmin --email a@example.org --role viewer --dry-run >/dev/null 2>&1; then
+    printf 'FAIL: invite-user must reject akadmin\n' >&2
+    exit 1
+fi
+if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" invite-user alice --email a@example.org --name $'Alice\r\nBcc: evil@x.com' --dry-run >/dev/null 2>&1; then
+    printf 'FAIL: invite-user must reject CRLF in --name\n' >&2
     exit 1
 fi
 if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site test-site --expire-in 90days --dry-run >/dev/null 2>&1; then
@@ -145,7 +464,7 @@ if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site test-s
     exit 1
 fi
 
-printf '5. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
+printf '8. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
 python3 -m unittest discover -s "$repo_root/tests" -p 'test_*.py' -v
 
-printf 'PASS: All oscar-federation-hub contract tests succeeded.\n'
+printf 'PASS: All oscar-federation-hub contract and security tests succeeded.\n'

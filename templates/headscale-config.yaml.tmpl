@@ -34,6 +34,10 @@ __DERP_PUBLIC_IP_LINE__
 
 disable_check_updates: true
 
+# Tagged server nodes (tag:oscar-site / tag:oscar-hub-gateway) keep registration
+# persistent so unattended field portals do not drop offline unexpectedly; WireGuard
+# Noise_IKpsk2 ephemeral transport session keys still rotate automatically every ~2 min.
+# Rotate a site's node identity anytime via Hub Control Center -> "Rotate Setup Key".
 node:
   expiry: 0
   ephemeral:

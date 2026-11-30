@@ -67,7 +67,7 @@ Caddy verifies every browser session against Authentik's embedded forward-auth o
 | **Enable Trusted Tunnel Header SSO** | `ON` |
 | **Verified Tunnel User Header** | `X-Authentik-Username` |
 | **Verified Tunnel Groups Header** | `X-Authentik-Groups` |
-| **Tunnel Shared Secret** | Contents of `state/secrets/oscar-tunnel-shared-secret.txt` on the Hub |
+| **Tunnel Shared Secret** | Per-site secret from `state/secrets/site-tunnel-secrets/<slug>.txt` (or legacy global `state/secrets/oscar-tunnel-shared-secret.txt`, both visible to Hub Admins under **Reveal Shared Secrets**) |
 | **IdP Administrator Group** | `oscar-admins` |
 | **IdP Operator Group** | `oscar-operators` |
 | **Auto-Provision Unrecognized Tunnel Users as Viewer** | `ON` (for `oscar-viewers` members) |
