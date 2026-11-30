@@ -46,6 +46,8 @@ OSCAR_ROLE_TO_GROUP = {
 }
 OSCAR_GROUP_SET = set(OSCAR_ROLE_TO_GROUP.values())
 ADMIN_GROUPS = {"oscar-admins", "authentik Admins"}
+RECOVERY_TOKEN_HOURS = 72
+RECOVERY_TOKEN_DURATION = f"hours={RECOVERY_TOKEN_HOURS}"
 
 UPSTREAM_REPOS = [
     ("Headscale", "HEADSCALE_VERSION", "juanfont/headscale"),
@@ -549,11 +551,13 @@ class HubConfig:
             uid = user["pk"]
             created = True
 
-        expires_at = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=72)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        expires_at = (
+            dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=RECOVERY_TOKEN_HOURS)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
         rec = self.authentik_request(
-            "POST", f"/core/users/{uid}/recovery/", {"expires": expires_at}
+            "POST",
+            f"/core/users/{uid}/recovery/",
+            {"token_duration": RECOVERY_TOKEN_DURATION},
         )
         link = str(rec.get("link") or "")
         if not link:
@@ -679,11 +683,13 @@ class HubConfig:
         }
         role = role_from_groups(group_names)
 
-        expires_at = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=72)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        expires_at = (
+            dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=RECOVERY_TOKEN_HOURS)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
         rec = self.authentik_request(
-            "POST", f"/core/users/{pk}/recovery/", {"expires": expires_at}
+            "POST",
+            f"/core/users/{pk}/recovery/",
+            {"token_duration": RECOVERY_TOKEN_DURATION},
         )
         link = str(rec.get("link") or "")
         if not link:
