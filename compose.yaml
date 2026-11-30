@@ -314,7 +314,6 @@ services:
       - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443"
       - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443/udp"
     environment:
-      OSCAR_TUNNEL_SHARED_SECRET: "${OSCAR_TUNNEL_SHARED_SECRET:-}"
       HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:?HUB_CONSOLE_INTERNAL_SECRET required}"
     volumes:
       - "${HUB_STATE_DIR:-./state}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro"

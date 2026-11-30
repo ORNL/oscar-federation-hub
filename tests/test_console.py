@@ -701,10 +701,10 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         ):
             self.assertIsNone(pattern.match(blocked), f"Should block OIDC redirect: {blocked}")
 
-        # Per-site tunnel secrets returned via POST /api/hub/admin/sso-secrets
+        # Per-site tunnel secrets returned via POST /api/hub/admin/sso-secrets (no legacy global tunnelSharedSecret)
         code, sec_data, _ = self._req("POST", "/api/hub/admin/sso-secrets", body={})
         self.assertEqual(code, 200)
-        self.assertEqual(sec_data["tunnelSharedSecret"], "tunnel-secret-value")
+        self.assertNotIn("tunnelSharedSecret", sec_data)
         self.assertEqual(sec_data["siteTunnelSecrets"], {"north-gate": "per-site-north-gate-secret"})
 
     def test_h17_reserved_slugs_blocked_in_console(self) -> None:

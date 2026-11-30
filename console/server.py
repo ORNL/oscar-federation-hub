@@ -227,9 +227,6 @@ class HubConfig:
     def authentik_token(self) -> str:
         return read_text_safe(self.secrets_dir / "authentik-api-token.txt")
 
-    def tunnel_shared_secret(self) -> str:
-        return read_text_safe(self.secrets_dir / "oscar-tunnel-shared-secret.txt")
-
     def site_tunnel_secrets(self) -> dict[str, str]:
         """Read per-site tunnel shared secrets mirrored read-only by oscar-hub.sh."""
         out: dict[str, str] = {}
@@ -292,9 +289,6 @@ class HubConfig:
                     continue
                 display = kv.get("SITE_DISPLAY_NAME") or f"OSCAR Site ({slug})"
                 trusted = kv.get("WITH_TRUSTED_HEADERS", "true").lower() == "true"
-                secret_scope = kv.get("TUNNEL_SECRET_SCOPE", "global").strip().lower()
-                if secret_scope not in ("per-site", "global"):
-                    secret_scope = "global"
                 maint_mode = kv.get("MAINTENANCE_MODE", "false").lower() == "true"
                 maint_reason = kv.get("MAINTENANCE_REASON", "").strip()
                 maint_allow = [
@@ -323,7 +317,7 @@ class HubConfig:
                     "lastSeen": peer.get("lastSeen", "") if include_internal_network else "",
                 }
                 if include_internal_network:
-                    entry["tunnelSecretScope"] = secret_scope
+                    entry["tunnelSecretScope"] = "per-site"
                 sites.append(entry)
         return sites
 
@@ -1521,7 +1515,6 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                     self._send_json(
                         HTTPStatus.OK,
                         {
-                            "tunnelSharedSecret": cfg.tunnel_shared_secret(),
                             "oidcClientSecret": cfg.oidc_client_secret(),
                             "siteTunnelSecrets": cfg.site_tunnel_secrets(),
                         },

@@ -1171,14 +1171,12 @@ function wireEvents() {
     try {
       const secrets = await api('POST', '/api/hub/admin/sso-secrets', {});
       clear(box);
-      const entries = [
-        ['Legacy Global Tunnel Shared Secret (fallback)', secrets.tunnelSharedSecret],
-        ['OIDC Client Secret', secrets.oidcClientSecret],
-      ];
+      const entries = [];
       const perSite = secrets.siteTunnelSecrets || {};
       for (const [slug, val] of Object.entries(perSite)) {
         entries.push([`Per-Site Tunnel Secret (${slug})`, val]);
       }
+      entries.push(['OIDC Client Secret', secrets.oidcClientSecret]);
       for (const [label, value] of entries) {
         const inp = node('input', { attrs: { type: 'text', readonly: '', value: value || '' } });
         const copyBtn = node('button', {

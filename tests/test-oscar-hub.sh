@@ -47,10 +47,14 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" init \
 assert_file_mode "$state_a/hub.env" 600
 assert_file_mode "$state_a/compose.env" 600
 assert_file_mode "$state_a/secrets/oidc-client-secret.txt" 600
-assert_file_mode "$state_a/secrets/oscar-tunnel-shared-secret.txt" 600
 assert_file_mode "$state_a/secrets/authentik-api-token.txt" 600
 assert_file_mode "$state_a/secrets/hub-console-internal-secret.txt" 600
 assert_file_mode "$state_a/secrets/hub-backup-key.txt" 600
+if [[ -e "$state_a/secrets/oscar-tunnel-shared-secret.txt" ]]; then
+    printf 'FAIL: legacy global oscar-tunnel-shared-secret.txt must not be created (H-16)\n' >&2
+    exit 1
+fi
+assert_not_contains "$state_a/compose.env" "OSCAR_TUNNEL_SHARED_SECRET="
 
 # Ensure hub-backup-key.txt is NEVER mirrored into hub-console secrets (H-13)
 [[ ! -e "$state_a/console/secrets/hub-backup-key.txt" ]] || {
@@ -86,7 +90,7 @@ assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Hub-Internal-Secre
 assert_contains "$state_a/caddy/Caddyfile" "reverse_proxy http://hub-console:8090"
 assert_not_contains "$state_a/caddy/Caddyfile" "trusted_proxies private_ranges"
 
-printf '2. Testing add-site (per-site secret + legacy fallback), portal XSS safety, invite-user, status, upgrade, and remove-site...\n'
+printf '2. Testing add-site (mandatory per-site secrets only), portal XSS safety, invite-user, status, upgrade, and remove-site...\n'
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site north-gate \
     --display-name "North Gate Portal" \
     --expire-in 24h \
@@ -105,16 +109,20 @@ assert_contains "$state_a/caddy/sites/north-gate.caddy" "oscar-north-gate.oscar.
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "oscar-north-gate.oscar.internal:18444"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "import oscar_reject_unsafe_paths"
 assert_not_contains "$state_a/caddy/sites/north-gate.caddy" 'Access-Control-Allow-Credentials "true"'
+assert_not_contains "$state_a/caddy/sites/north-gate.caddy" 'OSCAR_TUNNEL_SHARED_SECRET'
 assert_contains "$state_a/portal/index.html" "North Gate Portal"
 assert_contains "$state_a/portal/index.html" "https://north-gate.hub.example.org/video-guides/index.html#34-start-training-sandbox-and-academy"
 
-# Ensure no raw secret value (global OR per-site) leaks into 0644 site .caddy files
-raw_secret=$(tr -d '\r\n' <"$state_a/secrets/oscar-tunnel-shared-secret.txt")
+# Ensure no raw per-site secret value leaks into 0644 site .caddy files
 raw_site_secret=$(tr -d '\r\n' <"$state_a/secrets/site-tunnel-secrets/north-gate.txt")
-assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "$raw_secret"
 assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "$raw_site_secret"
 
-# Legacy site compatibility: pre-existing site without TUNNEL_SECRET_SCOPE keeps global secret across key rotation (H-16)
+# Legacy global fallback is closed (H-16): --use-global-tunnel-secret must be rejected, and
+# pre-existing sites without TUNNEL_SECRET_SCOPE auto-migrate to their own distinct per-site secret.
+if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site north-gate --use-global-tunnel-secret --dry-run >/dev/null 2>&1; then
+    printf 'FAIL: --use-global-tunnel-secret must be rejected (H-16)\n' >&2
+    exit 1
+fi
 cat >"$state_a/sites/legacy-site.env" <<'EOF'
 SITE_SLUG=legacy-site
 SITE_DISPLAY_NAME=Legacy Gate \x3cscript\x3ealert(1)\x3c/script\x3e
@@ -125,9 +133,16 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site legacy-si
     --display-name 'Legacy Gate \x3cscript\x3ealert(1)\x3c/script\x3e' \
     --expire-in 24h \
     --dry-run >/dev/null
-# shellcheck disable=SC2016
-assert_contains "$state_a/caddy/sites/legacy-site.caddy" 'header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
-assert_contains "$state_a/sites/legacy-site.env" "TUNNEL_SECRET_SCOPE=global"
+assert_file_mode "$state_a/secrets/site-tunnel-secrets/legacy-site.txt" 600
+assert_file_mode "$state_a/caddy/site-secrets/legacy-site.caddy" 600
+assert_contains "$state_a/caddy/sites/legacy-site.caddy" "import /etc/caddy/site-secrets/legacy-site.caddy"
+assert_not_contains "$state_a/caddy/sites/legacy-site.caddy" 'OSCAR_TUNNEL_SHARED_SECRET'
+assert_contains "$state_a/sites/legacy-site.env" "TUNNEL_SECRET_SCOPE=per-site"
+raw_legacy_secret=$(tr -d '\r\n' <"$state_a/secrets/site-tunnel-secrets/legacy-site.txt")
+if [[ $raw_legacy_secret == "$raw_site_secret" ]]; then
+    printf 'FAIL: per-site tunnel secrets must be unique per site!\n' >&2
+    exit 1
+fi
 # M-15: portal HTML must NOT decode \x3c into raw <script>
 assert_not_contains "$state_a/portal/index.html" "<script>alert(1)</script>"
 assert_contains "$state_a/portal/index.html" '\x3cscript\x3e'
@@ -155,7 +170,6 @@ if command -v docker >/dev/null 2>&1; then
     caddy_tag=$(awk -F= '$1 == "CADDY_VERSION" { print $2 }' "$repo_root/versions.env")
     if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
         docker run --rm \
-            -e OSCAR_TUNNEL_SHARED_SECRET=test-secret-placeholder-value \
             -e HUB_CONSOLE_INTERNAL_SECRET=test-console-secret-placeholder \
             -v "$state_a/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
             -v "$state_a/caddy/sites:/etc/caddy/sites:ro" \
@@ -287,7 +301,7 @@ cat >"$state_a/sites/expired-site.env" <<'EOF'
 SITE_SLUG=expired-site
 SITE_DISPLAY_NAME=Expired Site
 WITH_TRUSTED_HEADERS=true
-TUNNEL_SECRET_SCOPE=global
+TUNNEL_SECRET_SCOPE=per-site
 KEY_EXPIRES_EPOCH=1000
 EOF
 

@@ -479,8 +479,8 @@ sync_console_runtime_files() {
     fi
 
     local sec_name
+    rm -f -- "$console_secrets_dir/oscar-tunnel-shared-secret.txt"
     for sec_name in \
-        oscar-tunnel-shared-secret.txt \
         oidc-client-secret.txt \
         hub-console-internal-secret.txt; do
         if [[ -f "$secrets_dir/$sec_name" && ! -L "$secrets_dir/$sec_name" ]]; then
@@ -529,13 +529,12 @@ sync_console_runtime_files() {
 }
 
 write_compose_env() {
-    local hub_domain pg_pass ak_secret ak_bootstrap ak_token tunnel_secret console_secret admin_email bind_addr stun_bind
+    local hub_domain pg_pass ak_secret ak_bootstrap ak_token console_secret admin_email bind_addr stun_bind
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     pg_pass=$(tr -d '\r\n' <"$secrets_dir/authentik-postgres-password.txt")
     ak_secret=$(tr -d '\r\n' <"$secrets_dir/authentik-secret-key.txt")
     ak_bootstrap=$(tr -d '\r\n' <"$secrets_dir/authentik-bootstrap-password.txt")
     ak_token=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
-    tunnel_secret=$(tr -d '\r\n' <"$secrets_dir/oscar-tunnel-shared-secret.txt")
     console_secret=$(ensure_secret_file "$secrets_dir/hub-console-internal-secret.txt" 24)
     admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
     bind_addr=$(read_kv "$config_file" CADDY_BIND_ADDRESS)
@@ -553,7 +552,6 @@ PYTHON_VERSION=$PYTHON_VERSION
 HUB_HEADSCALE_URL=https://vpn.$hub_domain
 CADDY_BIND_ADDRESS=${bind_addr:-0.0.0.0}
 HEADSCALE_STUN_BIND=${stun_bind:-0.0.0.0}
-OSCAR_TUNNEL_SHARED_SECRET=$tunnel_secret
 HUB_CONSOLE_INTERNAL_SECRET=$console_secret
 AUTHENTIK_POSTGRES_USER=authentik
 AUTHENTIK_POSTGRES_DB=authentik
@@ -613,21 +611,13 @@ PY
 }
 
 render_site_caddyfile() {
-    local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true} secret_scope=${4:-}
-    local maint_mode=${5:-} maint_reason=${6:-} maint_allow=${7:-}
+    local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true}
+    local maint_mode=${4:-} maint_reason=${5:-} maint_allow=${6:-}
     local hub_domain secret_header_line="" per_site_secret_file="$site_tunnel_secrets_dir/$site_slug.txt"
     local site_env="$sites_dir/$site_slug.env"
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
-    mkdir -p "$caddy_sites_dir" "$caddy_site_secrets_dir"
-    chmod 0700 "$caddy_site_secrets_dir"
-
-    if [[ -z $secret_scope ]]; then
-        if [[ -s $per_site_secret_file && ! -L $per_site_secret_file ]]; then
-            secret_scope="per-site"
-        else
-            secret_scope="global"
-        fi
-    fi
+    mkdir -p "$caddy_sites_dir" "$caddy_site_secrets_dir" "$site_tunnel_secrets_dir"
+    chmod 0700 "$caddy_site_secrets_dir" "$site_tunnel_secrets_dir"
 
     if [[ -z $maint_mode && -f $site_env && ! -L $site_env ]]; then
         maint_mode=$(read_kv "$site_env" MAINTENANCE_MODE)
@@ -638,10 +628,12 @@ render_site_caddyfile() {
     [[ -n $maint_reason ]] || maint_reason="Down for scheduled maintenance / automated testing"
 
     if [[ $with_trusted_headers == true ]]; then
-        if [[ $secret_scope == per-site && -s $per_site_secret_file && ! -L $per_site_secret_file ]]; then
-            # Write per-site secret snippet inside 0700 root-only caddy/site-secrets/
-            # without exposing raw secret in argv or 0644 caddy/sites/<slug>.caddy.
-            python3 - "$per_site_secret_file" "$caddy_site_secrets_dir/$site_slug.caddy" <<'PY'
+        # Mandatory dedicated per-site tunnel shared secret (H-16; zero global fallback).
+        # Auto-mints a unique secret on first render for any pre-existing site being upgraded.
+        ensure_secret_file "$per_site_secret_file" 24 >/dev/null
+        # Write per-site secret snippet inside 0700 root-only caddy/site-secrets/
+        # without exposing raw secret in argv or 0644 caddy/sites/<slug>.caddy.
+        python3 - "$per_site_secret_file" "$caddy_site_secrets_dir/$site_slug.caddy" <<'PY'
 import os, sys
 sec_file, out_file = sys.argv[1:3]
 with open(sec_file, "r", encoding="utf-8") as fh:
@@ -662,12 +654,7 @@ except Exception:
         pass
     raise
 PY
-            secret_header_line="					import /etc/caddy/site-secrets/$site_slug.caddy"
-        else
-            rm -f -- "$caddy_site_secrets_dir/$site_slug.caddy"
-            # shellcheck disable=SC2016
-            secret_header_line='					header_up X-Oscar-Tunnel-Secret "{$OSCAR_TUNNEL_SHARED_SECRET}"'
-        fi
+        secret_header_line="					import /etc/caddy/site-secrets/$site_slug.caddy"
     else
         rm -f -- "$caddy_site_secrets_dir/$site_slug.caddy"
     fi
@@ -871,7 +858,7 @@ PY
 }
 
 render_all_site_caddyfiles() {
-    local hub_domain admin_email esc_domain esc_email site_file slug display trusted scope m_mode m_reason m_allow
+    local hub_domain admin_email esc_domain esc_email site_file slug display trusted m_mode m_reason m_allow
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
     esc_domain=$(escape_sed_replacement "$hub_domain")
@@ -888,12 +875,11 @@ render_all_site_caddyfiles() {
         slug=$(read_kv "$site_file" SITE_SLUG)
         display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
         trusted=$(read_kv "$site_file" WITH_TRUSTED_HEADERS)
-        scope=$(read_kv "$site_file" TUNNEL_SECRET_SCOPE)
         m_mode=$(read_kv "$site_file" MAINTENANCE_MODE)
         m_reason=$(read_kv "$site_file" MAINTENANCE_REASON)
         m_allow=$(read_kv "$site_file" MAINTENANCE_ALLOW_USERS)
         [[ -n $slug ]] && valid_slug "$slug" || continue
-        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "$scope" "${m_mode:-false}" "$m_reason" "$m_allow"
+        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "${m_mode:-false}" "$m_reason" "$m_allow"
     done
 }
 
@@ -1231,8 +1217,7 @@ Commands:
                      --expire-in <duration>          Enrollment key lifetime (default: 24h; e.g. 12h, 24h, 7d)
                      --with-trusted-headers          Enable zero-click Authentik header SSO (default: ON)
                      --no-trusted-headers            Disable tunnel shared-secret header injection (OIDC only)
-                     --use-global-tunnel-secret      Use legacy global OSCAR_TUNNEL_SHARED_SECRET instead of per-site secret
-                     --rotate-tunnel-secret          Mint/rotate a dedicated per-site tunnel shared secret
+                     --rotate-tunnel-secret          Rotate this site's dedicated per-site tunnel shared secret
                      --no-mint-key                   Update Caddy route in place without minting a new WireGuard key
                      --dry-run                       Render configs without invoking Docker/Headscale
 
@@ -1833,7 +1818,6 @@ cmd_init() {
     ensure_secret_file "$secrets_dir/authentik-secret-key.txt" 32 >/dev/null
     ensure_secret_file "$secrets_dir/authentik-bootstrap-password.txt" 16 >/dev/null
     ensure_secret_file "$secrets_dir/authentik-api-token.txt" 24 >/dev/null
-    ensure_secret_file "$secrets_dir/oscar-tunnel-shared-secret.txt" 24 >/dev/null
     ensure_secret_file "$secrets_dir/hub-console-internal-secret.txt" 24 >/dev/null
     ensure_secret_file "$secrets_dir/hub-backup-key.txt" 32 >/dev/null
     if [[ ! -f "$secrets_dir/hub-tailscale-auth-key.txt" ]]; then
@@ -1971,7 +1955,7 @@ cmd_add_site() {
     load_versions
 
     local site_slug="" display_name="" with_trusted_headers="true" no_mint_key="false" expire_in="24h" dry_run="false"
-    local use_global_secret="false" rotate_tunnel_secret="false"
+    local rotate_tunnel_secret="false"
     if (($# > 0)) && [[ $1 != --* ]]; then
         site_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
         shift
@@ -1981,7 +1965,6 @@ cmd_add_site() {
             --display-name) display_name=${2:-}; shift 2 ;;
             --with-trusted-headers) with_trusted_headers="true"; shift ;;
             --no-trusted-headers) with_trusted_headers="false"; shift ;;
-            --use-global-tunnel-secret) use_global_secret="true"; shift ;;
             --rotate-tunnel-secret) rotate_tunnel_secret="true"; shift ;;
             --no-mint-key|--no-mint-token|--no-key) no_mint_key="true"; shift ;;
             --expire-in) expire_in=${2:-}; shift 2 ;;
@@ -2004,29 +1987,12 @@ cmd_add_site() {
     mkdir -p "$site_tunnel_secrets_dir" "$caddy_site_secrets_dir"
     chmod 0700 "$site_tunnel_secrets_dir" "$caddy_site_secrets_dir"
 
-    # Per-site tunnel shared secret with 100% backward compatibility for existing legacy sites (H-16):
-    # - Brand-new sites default to a dedicated per-site secret unless --use-global-tunnel-secret is passed.
-    # - Existing legacy sites (without TUNNEL_SECRET_SCOPE=per-site) preserve their global secret across
-    #   WireGuard key rotations unless --rotate-tunnel-secret is explicitly passed.
-    local secret_scope="per-site" per_site_secret_file="$site_tunnel_secrets_dir/$site_slug.txt"
-    if [[ $use_global_secret == true ]]; then
-        secret_scope="global"
-        rm -f -- "$per_site_secret_file" "$caddy_site_secrets_dir/$site_slug.caddy"
-    elif [[ $rotate_tunnel_secret == true ]]; then
-        secret_scope="per-site"
+    # Mandatory unique per-site tunnel shared secret (H-16; zero global fallback).
+    local per_site_secret_file="$site_tunnel_secrets_dir/$site_slug.txt"
+    if [[ $rotate_tunnel_secret == true ]]; then
         rm -f -- "$per_site_secret_file"
-        ensure_secret_file "$per_site_secret_file" 24 >/dev/null
-    elif [[ -f $existing_env && ! -L $existing_env ]]; then
-        local prior_scope
-        prior_scope=$(read_kv "$existing_env" TUNNEL_SECRET_SCOPE)
-        if [[ $prior_scope == "per-site" || ( -s $per_site_secret_file && ! -L $per_site_secret_file ) ]]; then
-            secret_scope="per-site"
-            ensure_secret_file "$per_site_secret_file" 24 >/dev/null
-        else
-            secret_scope="global"
-        fi
-    else
-        secret_scope="per-site"
+    fi
+    if [[ $with_trusted_headers == true ]]; then
         ensure_secret_file "$per_site_secret_file" 24 >/dev/null
     fi
 
@@ -2049,7 +2015,7 @@ cmd_add_site() {
         printf 'SITE_SLUG=%s\n' "$site_slug"
         printf 'SITE_DISPLAY_NAME=%s\n' "$display_name"
         printf 'WITH_TRUSTED_HEADERS=%s\n' "$with_trusted_headers"
-        printf 'TUNNEL_SECRET_SCOPE=%s\n' "$secret_scope"
+        printf 'TUNNEL_SECRET_SCOPE=per-site\n'
         printf 'KEY_EXPIRES_EPOCH=%s\n' "$key_expires_epoch"
         if [[ $prev_maint_mode == true ]]; then
             printf 'MAINTENANCE_MODE=true\n'
@@ -2060,7 +2026,7 @@ cmd_add_site() {
     } >"$existing_env"
     chmod 0600 "$existing_env"
 
-    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers" "$secret_scope" "${prev_maint_mode:-false}" "$prev_maint_reason" "$prev_maint_allow"
+    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers" "${prev_maint_mode:-false}" "$prev_maint_reason" "$prev_maint_allow"
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
@@ -2090,7 +2056,7 @@ cmd_add_site() {
 Site Registered:          https://$site_slug.$hub_domain
 Practice Sandbox Tunnel:  https://$site_slug-sandbox.$hub_domain
 WireGuard MagicDNS Peer:  oscar-$site_slug.oscar.internal
-Tunnel Secret Scope:      $secret_scope
+Tunnel Secret Scope:      per-site
 ========================================================================
 EOF
     if [[ $no_mint_key != true ]]; then
@@ -2116,17 +2082,13 @@ EOF
         printf 'Existing WireGuard node preserved without minting a new enrollment key.\n'
     fi
     if [[ $with_trusted_headers == true ]]; then
-        local secret_hint="$secrets_dir/oscar-tunnel-shared-secret.txt"
-        if [[ $secret_scope == per-site ]]; then
-            secret_hint="$per_site_secret_file"
-        fi
         cat <<EOF
 
 3) Zero-Click Authentik Forward-Auth SSO (OSCAR -> Users & Access -> Sign-In & SSO Policy):
    Enable Trusted Tunnel Header SSO : ON
    Verified User Header             : X-Authentik-Username
    Verified Groups Header           : X-Authentik-Groups
-   Tunnel Shared Secret             : (see Hub UI or $secret_hint)
+   Tunnel Shared Secret             : (see Hub UI or $per_site_secret_file)
    External SSO Admin Console URL   : https://$hub_domain/
 ========================================================================
 EOF
@@ -2830,10 +2792,9 @@ cmd_maintenance() {
         fail "Invalid --allow-users list (use comma-separated usernames containing letters, digits, ., _, -)."
     fi
 
-    local display trusted secret_scope key_expires_epoch now_utc new_mode="false"
+    local display trusted key_expires_epoch now_utc new_mode="false"
     display=$(read_kv "$site_env" SITE_DISPLAY_NAME)
     trusted=$(read_kv "$site_env" WITH_TRUSTED_HEADERS)
-    secret_scope=$(read_kv "$site_env" TUNNEL_SECRET_SCOPE)
     key_expires_epoch=$(read_kv "$site_env" KEY_EXPIRES_EPOCH)
     [[ -n $display ]] || display="OSCAR Site ($site_slug)"
     [[ -n $trusted ]] || trusted="true"
@@ -2853,7 +2814,7 @@ cmd_maintenance() {
         printf 'SITE_SLUG=%s\n' "$site_slug"
         printf 'SITE_DISPLAY_NAME=%s\n' "$display"
         printf 'WITH_TRUSTED_HEADERS=%s\n' "$trusted"
-        [[ -n $secret_scope ]] && printf 'TUNNEL_SECRET_SCOPE=%s\n' "$secret_scope"
+        printf 'TUNNEL_SECRET_SCOPE=per-site\n'
         [[ -n $key_expires_epoch ]] && printf 'KEY_EXPIRES_EPOCH=%s\n' "$key_expires_epoch"
         if [[ $new_mode == true ]]; then
             printf 'MAINTENANCE_MODE=true\n'
@@ -2868,7 +2829,7 @@ cmd_maintenance() {
     chmod 0600 "$tmp_env"
     mv -f "$tmp_env" "$site_env"
 
-    render_site_caddyfile "$site_slug" "$display" "$trusted" "$secret_scope" "$new_mode" "$reason" "$allow_users"
+    render_site_caddyfile "$site_slug" "$display" "$trusted" "$new_mode" "$reason" "$allow_users"
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
