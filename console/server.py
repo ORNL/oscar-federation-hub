@@ -45,7 +45,12 @@ OSCAR_ROLE_TO_GROUP = {
     "viewer": "oscar-viewers",
 }
 OSCAR_GROUP_SET = set(OSCAR_ROLE_TO_GROUP.values())
-ADMIN_GROUPS = {"oscar-admins", "authentik Admins"}
+# Hub Control Center administration (#users, #sites, #updates, SSO secrets) is
+# restricted strictly to Authentik Hub administrators so OSCAR site admins
+# (oscar-admins) can manage connected OSCAR portals without creating or editing
+# Federation Hub accounts.
+HUB_ADMIN_GROUPS = {"authentik Admins"}
+OSCAR_ADMIN_GROUPS = {"oscar-admins", "authentik Admins"}
 RECOVERY_TOKEN_HOURS = 72
 RECOVERY_TOKEN_DURATION = f"hours={RECOVERY_TOKEN_HOURS}"
 
@@ -112,13 +117,17 @@ def parse_groups_header(raw: str) -> set[str]:
 
 
 def role_from_groups(groups: set[str]) -> str:
-    if groups & ADMIN_GROUPS:
+    if groups & OSCAR_ADMIN_GROUPS:
         return "admin"
     if "oscar-operators" in groups:
         return "operator"
     if "oscar-viewers" in groups:
         return "viewer"
     return "viewer"
+
+
+def is_hub_admin(groups: set[str]) -> bool:
+    return bool(groups & HUB_ADMIN_GROUPS)
 
 
 class HubConfig:
@@ -401,12 +410,13 @@ class HubConfig:
                 str(g.get("name", "")) for g in groups_obj if isinstance(g, dict) and g.get("name")
             }
             role = "none"
-            if group_names & ADMIN_GROUPS or u.get("is_superuser"):
+            if group_names & OSCAR_ADMIN_GROUPS or u.get("is_superuser"):
                 role = "admin"
             elif "oscar-operators" in group_names:
                 role = "operator"
             elif "oscar-viewers" in group_names:
                 role = "viewer"
+            user_is_hub_admin = bool(group_names & HUB_ADMIN_GROUPS or u.get("is_superuser"))
             pk = u.get("pk")
             pk_count = passkey_counts_by_pk.get(pk, 0) if isinstance(pk, int) else 0
             uname_count = passkey_counts_by_username.get(uname, 0)
@@ -423,6 +433,7 @@ class HubConfig:
                     "email": u.get("email") or "",
                     "isActive": bool(u.get("is_active", False)),
                     "isSuperuser": bool(u.get("is_superuser", False)),
+                    "isHubAdmin": user_is_hub_admin,
                     "groups": sorted(group_names),
                     "role": role,
                     "passkeyCount": max(pk_count, uname_count),
@@ -1010,20 +1021,22 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
             email = (self.headers.get("X-Authentik-Email") or "").strip()
             groups = parse_groups_header(self.headers.get("X-Authentik-Groups") or "")
             role = role_from_groups(groups)
+            hub_admin = is_hub_admin(groups)
             return {
                 "username": username,
                 "name": name,
                 "email": email,
                 "groups": sorted(groups),
                 "role": role,
-                "isAdmin": role == "admin",
+                "isAdmin": hub_admin,
+                "isHubAdmin": hub_admin,
             }
 
         def _require_admin(self, user: dict[str, Any]) -> bool:
             if not user.get("isAdmin"):
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
-                    {"error": "Hub Administrator privileges (oscar-admins) are required."},
+                    {"error": "Hub Administrator privileges (authentik Admins) are required."},
                 )
                 return False
             return True
@@ -1062,7 +1075,9 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                             "domain": domain,
                             "portalUrl": f"https://{domain}/",
                             "authUrl": f"https://auth.{domain}/if/user/",
-                            "authentikAdminUrl": f"https://auth.{domain}/if/admin/",
+                            "authentikAdminUrl": (
+                                f"https://auth.{domain}/if/admin/" if user["isAdmin"] else ""
+                            ),
                             "vpnUrl": f"https://vpn.{domain}",
                         },
                         "sites": cfg.registered_sites(),

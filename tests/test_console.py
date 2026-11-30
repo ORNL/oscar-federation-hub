@@ -159,7 +159,7 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             "X-Hub-Internal-Secret": "topsecret-internal-key",
             "X-Authentik-Username": "admin1",
             "X-Authentik-Name": "Hub Admin",
-            "X-Authentik-Groups": "oscar-admins",
+            "X-Authentik-Groups": "authentik Admins|oscar-admins",
             "Sec-Fetch-Site": "same-origin",
         }
         if method in ("POST", "DELETE", "PATCH"):
@@ -216,6 +216,52 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         c, _, hdrs = self._req("POST", "/api/hub/admin/sso-secrets", headers=op_headers, body={})
         self.assertEqual(c, 403)
         self.assertEqual(hdrs.get("Connection"), "close")
+
+    def test_oscar_site_admin_cannot_access_hub_admin_or_create_accounts(self) -> None:
+        site_admin_headers = {
+            "X-Authentik-Username": "drewbotts",
+            "X-Authentik-Groups": "oscar-admins",
+        }
+        code, data, _ = self._req("GET", "/api/hub/overview", headers=site_admin_headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(data["me"]["role"], "admin")
+        self.assertFalse(data["me"]["isAdmin"])
+        self.assertFalse(data["me"]["isHubAdmin"])
+        self.assertEqual(data["hub"]["authentikAdminUrl"], "")
+        self.assertEqual(data["sites"][0]["slug"], "north-gate")
+
+        for admin_get in (
+            "/api/hub/admin/status",
+            "/api/hub/admin/users",
+            "/api/hub/admin/updates",
+            "/api/hub/admin/backups/oscar-hub-backup-20261129T120000Z.tar.gz/download",
+        ):
+            c, err, _ = self._req("GET", admin_get, headers=site_admin_headers)
+            self.assertEqual(c, 403, f"Expected 403 on GET {admin_get} for oscar-admins only")
+            self.assertIn("authentik Admins", err.get("error", ""))
+
+        for admin_post, payload in (
+            (
+                "/api/hub/admin/users/invite",
+                {"username": "extra", "email": "extra@example.org", "role": "operator"},
+            ),
+            (
+                "/api/hub/admin/users/bulk-invite",
+                {"users": [{"username": "extra", "email": "extra@example.org", "role": "operator"}]},
+            ),
+            ("/api/hub/admin/users/20/recovery-link", {}),
+            ("/api/hub/admin/users/20/role", {"role": "admin"}),
+            ("/api/hub/admin/users/20/status", {"isActive": False}),
+            ("/api/hub/admin/sites", {"slug": "rogue-site", "displayName": "Rogue"}),
+            ("/api/hub/admin/sso-secrets", {}),
+            ("/api/hub/admin/backups", {}),
+            ("/api/hub/admin/upgrade", {"pullRepo": False}),
+        ):
+            c, _, _ = self._req("POST", admin_post, headers=site_admin_headers, body=payload)
+            self.assertEqual(c, 403, f"Expected 403 on POST {admin_post} for oscar-admins only")
+
+        del_code, _, _ = self._req("DELETE", "/api/hub/admin/users/20", headers=site_admin_headers)
+        self.assertEqual(del_code, 403)
 
     def test_csrf_missing_header_or_origin_mismatch_blocked(self) -> None:
         code, _, _ = self._req(
@@ -356,10 +402,12 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.cfg.authentik_request = fake_ak  # type: ignore[method-assign]
         users = {u["username"]: u for u in self.cfg.list_users("tyroneharris")}
         self.assertEqual(users["tyroneharris"]["passkeyCount"], 2)
+        self.assertTrue(users["tyroneharris"]["isHubAdmin"])
         self.assertEqual(
             users["tyroneharris"]["passkeyNames"], ["Google Password Manager", "YubiKey 5"]
         )
         self.assertEqual(users["op1"]["passkeyCount"], 1)
+        self.assertFalse(users["op1"]["isHubAdmin"])
         self.assertEqual(users["op1"]["passkeyNames"], ["Touch ID"])
         self.assertEqual(users["viewer1"]["passkeyCount"], 0)
         self.assertEqual(users["viewer1"]["passkeyNames"], [])

@@ -240,17 +240,22 @@ function renderHeader() {
   el('user-display-name').textContent = me.name || me.username;
 
   const roleBadge = el('user-role-badge');
-  const roleLabel =
-    me.role === 'admin' ? 'Administrator' : me.role === 'operator' ? 'Operator' : 'Viewer';
+  const roleLabel = me.isAdmin
+    ? 'Hub Administrator'
+    : me.role === 'admin'
+      ? 'OSCAR Site Admin'
+      : me.role === 'operator'
+        ? 'Operator'
+        : 'Viewer';
   roleBadge.textContent = roleLabel;
   roleBadge.className = `badge ${
-    me.role === 'admin' ? 'badge-info' : me.role === 'operator' ? 'badge-ok' : 'badge-neutral'
+    me.isAdmin || me.role === 'admin' ? 'badge-info' : me.role === 'operator' ? 'badge-ok' : 'badge-neutral'
   }`;
 
   el('link-my-account').href = hub.authUrl;
-  el('link-authentik-admin').href = hub.authentikAdminUrl;
+  el('link-authentik-admin').href = hub.authentikAdminUrl || '#';
   el('link-authentik-admin').hidden = !me.isAdmin;
-  el('link-authentik-users').href = `${hub.authentikAdminUrl}#/identity/users`;
+  el('link-authentik-users').href = hub.authentikAdminUrl ? `${hub.authentikAdminUrl}#/identity/users` : '#';
 
   el('admin-tablist').hidden = !me.isAdmin;
   el('sites-admin-actions').hidden = !me.isAdmin;
@@ -441,9 +446,10 @@ function renderUsers() {
       ]),
     ]);
 
-    const roleLabel =
-      user.role === 'admin'
-        ? 'Administrator'
+    const roleLabel = user.isHubAdmin
+      ? 'Hub Administrator'
+      : user.role === 'admin'
+        ? 'OSCAR Site Admin'
         : user.role === 'operator'
           ? 'Operator'
           : user.role === 'viewer'
