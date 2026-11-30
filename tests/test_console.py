@@ -405,6 +405,7 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             if method == "PATCH" and path == "/core/users/102/":
                 return {"pk": 102}
             if method == "POST" and path.endswith("/recovery/"):
+                self.assertEqual(payload, {"token_duration": "hours=72"})
                 return {"link": "http://authentik-server:9000/recovery/use-token/tok-123/"}
             raise AssertionError(f"Unexpected call {method} {path}")
 
@@ -431,6 +432,72 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.assertFalse(by_u["a.patel"]["created"])
         self.assertFalse(by_u["bad.row"]["ok"])
         self.assertIn("email", by_u["bad.row"]["error"].lower())
+
+    def test_recovery_link_sends_authentik_token_duration_for_invite_and_refresh(self) -> None:
+        recovery_payloads: list[tuple[str, dict]] = []
+
+        def fake_ak(method: str, path: str, payload=None):
+            if method == "GET" and path.startswith("/core/groups/"):
+                if "oscar-admins" in path:
+                    return {"results": [{"pk": "g-admin", "name": "oscar-admins"}]}
+                if "oscar-operators" in path:
+                    return {"results": [{"pk": "g-op", "name": "oscar-operators"}]}
+                if "oscar-viewers" in path:
+                    return {"results": [{"pk": "g-view", "name": "oscar-viewers"}]}
+            if method == "GET" and path == "/core/users/?username=k.stricklin":
+                return {"results": []}
+            if method == "POST" and path == "/core/users/":
+                return {"pk": 30}
+            if method == "GET" and path == "/core/users/30/":
+                return {
+                    "pk": 30,
+                    "username": "k.stricklin",
+                    "name": "Kalyn Stricklin",
+                    "email": "k.stricklin@example.org",
+                    "groups_obj": [{"name": "oscar-admins"}],
+                }
+            if method == "POST" and path == "/core/users/30/recovery/":
+                recovery_payloads.append((path, dict(payload or {})))
+                return {
+                    "link": "http://authentik-server:9000/if/flow/oscar-passkey-onboarding/?flow_token=tok-72h"
+                }
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        self.cfg.authentik_request = fake_ak  # type: ignore[method-assign]
+        inv_code, inv_data, _ = self._req(
+            "POST",
+            "/api/hub/admin/users/invite",
+            body={
+                "username": "k.stricklin",
+                "email": "k.stricklin@example.org",
+                "name": "Kalyn Stricklin",
+                "role": "admin",
+            },
+        )
+        self.assertEqual(inv_code, 200)
+        self.assertEqual(
+            inv_data["recoveryUrl"],
+            "https://auth.hub.example.org/if/flow/oscar-passkey-onboarding/?flow_token=tok-72h",
+        )
+
+        ref_code, ref_data, _ = self._req(
+            "POST",
+            "/api/hub/admin/users/30/recovery-link",
+            body={},
+        )
+        self.assertEqual(ref_code, 200)
+        self.assertEqual(
+            ref_data["recoveryUrl"],
+            "https://auth.hub.example.org/if/flow/oscar-passkey-onboarding/?flow_token=tok-72h",
+        )
+
+        self.assertEqual(
+            recovery_payloads,
+            [
+                ("/core/users/30/recovery/", {"token_duration": "hours=72"}),
+                ("/core/users/30/recovery/", {"token_duration": "hours=72"}),
+            ],
+        )
 
 
 if __name__ == "__main__":

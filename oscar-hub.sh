@@ -1264,7 +1264,7 @@ cmd_invite_user() {
 
     if [[ $dry_run == true ]]; then
         info "[dry-run] Would create/update Authentik user '$username' ($email) in '$group' and mint a 1-tap Passkey link."
-        printf 'Step 1 (Passkey Setup): https://auth.%s/if/flow/oscar-passkey-onboarding/?itoken=<generated>\n' "$hub_domain"
+        printf 'Step 1 (Passkey Setup): https://auth.%s/if/flow/oscar-passkey-onboarding/?flow_token=<generated>\n' "$hub_domain"
         printf 'Step 2 (Sandbox Video): %s\n' "$video_url"
         return 0
     fi
@@ -1273,7 +1273,6 @@ cmd_invite_user() {
     api_token=$(tr -d '\r\n' <"$secrets_dir/authentik-api-token.txt")
     recovery_url=$(python3 - "$hub_domain" "$api_token" "$username" "$email" "$display_name" "$group" <<'PY'
 import json, sys, urllib.error, urllib.parse, urllib.request
-from datetime import datetime, timedelta, timezone
 
 hub_domain, token, username, email, display_name, group_name = sys.argv[1:7]
 base = f"https://auth.{hub_domain}/api/v3"
@@ -1323,13 +1322,14 @@ else:
     })
     uid = user["pk"]
 
-expires = (datetime.now(timezone.utc) + timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
-rec = api("POST", f"/core/users/{uid}/recovery/", {"expires": expires})
-link = rec.get("link", "")
+rec = api("POST", f"/core/users/{uid}/recovery/", {"token_duration": "hours=72"})
+link = str(rec.get("link") or "").strip()
 if not link:
     sys.exit("Authentik recovery endpoint did not return a link.")
-if link.startswith("/"):
-    link = f"https://auth.{hub_domain}{link}"
+parsed = urllib.parse.urlsplit(link)
+path = parsed.path if parsed.path.startswith("/") else f"/{parsed.path}"
+query = f"?{parsed.query}" if parsed.query else ""
+link = f"https://auth.{hub_domain}{path}{query}"
 print(link)
 PY
 )
