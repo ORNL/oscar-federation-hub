@@ -547,6 +547,58 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             ],
         )
 
+    def test_site_maintenance_mode_endpoint_and_overview_fields(self) -> None:
+        # Non-Hub-Admin (even oscar-admins!) must be rejected with 403
+        code, _, _ = self._req(
+            "POST",
+            "/api/hub/admin/sites/north-gate/maintenance",
+            headers={"X-Authentik-Username": "siteadmin", "X-Authentik-Groups": "oscar-admins"},
+            body={"enabled": True, "reason": "Running regression"},
+        )
+        self.assertEqual(code, 403)
+
+        # Unknown site -> 404
+        code, _, _ = self._req(
+            "POST",
+            "/api/hub/admin/sites/missing-site/maintenance",
+            body={"enabled": True},
+        )
+        self.assertEqual(code, 404)
+
+        # Over-length reason -> 400
+        code, _, _ = self._req(
+            "POST",
+            "/api/hub/admin/sites/north-gate/maintenance",
+            body={"enabled": True, "reason": "x" * 161},
+        )
+        self.assertEqual(code, 400)
+
+        # Hub Admin succeeds and enqueues set-maintenance job
+        code, job, _ = self._req(
+            "POST",
+            "/api/hub/admin/sites/north-gate/maintenance",
+            body={"enabled": True, "reason": "Automated regression testing", "allowUsers": "tyroneharris"},
+        )
+        self.assertEqual(code, 202)
+        self.assertEqual(job["action"], "set-maintenance")
+
+        # Write maintenance state to site .env and verify overview exposes it cleanly
+        site_env = self.cfg.sites_dir / "north-gate.env"
+        site_env.write_text(
+            site_env.read_text(encoding="utf-8")
+            + "MAINTENANCE_MODE=true\n"
+            + "MAINTENANCE_REASON=Automated regression testing\n"
+            + "MAINTENANCE_ALLOW_USERS=tyroneharris\n"
+            + "MAINTENANCE_UPDATED_AT=2026-11-30T13:00:00Z\n",
+            encoding="utf-8",
+        )
+        code, ov, _ = self._req("GET", "/api/hub/overview")
+        self.assertEqual(code, 200)
+        ng = next(s for s in ov["sites"] if s["slug"] == "north-gate")
+        self.assertTrue(ng["maintenanceMode"])
+        self.assertEqual(ng["maintenanceReason"], "Automated regression testing")
+        self.assertEqual(ng["maintenanceAllowUsers"], ["tyroneharris"])
+
 
 if __name__ == "__main__":
     unittest.main()

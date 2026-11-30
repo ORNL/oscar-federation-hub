@@ -14,6 +14,7 @@ __SITE_SLUG__.__HUB_DOMAIN__ {
 		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
 		header_regexp fed_auth Authorization ^Bearer\s+oscar_fed_
 	}
+__MAINTENANCE_MATCHERS_BLOCK__
 
 	route {
 		import oscar_strip_spoofed_identity
@@ -34,6 +35,7 @@ __SITE_SLUG__.__HUB_DOMAIN__ {
 		# Explicitly strips Trusted Tunnel SSO headers so only OSCAR's constant-time
 		# FederationTokenRecord verifier can authorize these API requests.
 		handle @federation_bearer {
+__MAINTENANCE_FEDERATION_GUARD__
 			header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
 			header @hub_cors_origin Access-Control-Allow-Credentials "true"
 			header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
@@ -56,6 +58,7 @@ __SITE_SLUG__.__HUB_DOMAIN__ {
 		handle {
 			route {
 				import oscar_authentik_forward_auth
+__MAINTENANCE_GUARD_BLOCK__
 				header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
 				header @hub_cors_origin Access-Control-Allow-Credentials "true"
 				header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
@@ -78,8 +81,10 @@ __TRUSTED_SECRET_HEADER_LINE__
 
 __SITE_SLUG__-sandbox.__HUB_DOMAIN__ {
 	import oscar_security_headers
+__MAINTENANCE_SANDBOX_MATCHERS_BLOCK__
 	route {
 		import oscar_authentik_forward_auth
+__MAINTENANCE_SANDBOX_GUARD_BLOCK__
 		reverse_proxy http://oscar-__SITE_SLUG__.oscar.internal:18444 {
 			flush_interval -1
 			header_up Host {http.request.host}
