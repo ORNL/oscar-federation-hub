@@ -2692,8 +2692,8 @@ cmd_upgrade() {
     info "Validating Docker Compose configuration..."
     run_compose config -q
     if run_compose ps --status running --services 2>/dev/null | grep -Fxq caddy; then
-        info "Validating rendered Caddyfile syntax before container update..."
-        run_compose exec -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+        info "Validating rendered Caddyfile syntax against updated Compose mounts before container update..."
+        run_compose run --rm --no-deps -T --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
     fi
 
     LAST_BACKUP_ARCHIVE=""
