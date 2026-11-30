@@ -614,7 +614,9 @@ PY
 
 render_site_caddyfile() {
     local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true} secret_scope=${4:-}
+    local maint_mode=${5:-} maint_reason=${6:-} maint_allow=${7:-}
     local hub_domain secret_header_line="" per_site_secret_file="$site_tunnel_secrets_dir/$site_slug.txt"
+    local site_env="$sites_dir/$site_slug.env"
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     mkdir -p "$caddy_sites_dir" "$caddy_site_secrets_dir"
     chmod 0700 "$caddy_site_secrets_dir"
@@ -626,6 +628,14 @@ render_site_caddyfile() {
             secret_scope="global"
         fi
     fi
+
+    if [[ -z $maint_mode && -f $site_env && ! -L $site_env ]]; then
+        maint_mode=$(read_kv "$site_env" MAINTENANCE_MODE)
+        maint_reason=$(read_kv "$site_env" MAINTENANCE_REASON)
+        maint_allow=$(read_kv "$site_env" MAINTENANCE_ALLOW_USERS)
+    fi
+    [[ $maint_mode == true ]] || maint_mode="false"
+    [[ -n $maint_reason ]] || maint_reason="Down for scheduled maintenance / automated testing"
 
     if [[ $with_trusted_headers == true ]]; then
         if [[ $secret_scope == per-site && -s $per_site_secret_file && ! -L $per_site_secret_file ]]; then
@@ -668,18 +678,183 @@ PY
         "$site_slug" \
         "$display_name" \
         "$hub_domain" \
-        "$secret_header_line" <<'PY'
-import os, re, sys
+        "$secret_header_line" \
+        "$maint_mode" \
+        "$maint_reason" \
+        "$maint_allow" <<'PY'
+import html
+import json
+import os
+import re
+import sys
 
-tmpl_path, out_path, slug, display_name, domain, secret_line = sys.argv[1:7]
+(
+    tmpl_path,
+    out_path,
+    slug,
+    display_name,
+    domain,
+    secret_line,
+    maint_mode,
+    maint_reason,
+    maint_allow,
+) = sys.argv[1:10]
+
 with open(tmpl_path, "r", encoding="utf-8") as fh:
     lines = fh.read().splitlines()
 escaped_domain = re.escape(domain)
+
+maint_matchers = ""
+maint_fed_guard = ""
+maint_guard = ""
+maint_sb_matchers = ""
+maint_sb_guard = ""
+
+if maint_mode == "true":
+    allow_users = [
+        u.strip()
+        for u in maint_allow.split(",")
+        if u.strip() and re.fullmatch(r"[A-Za-z0-9._-]+", u.strip())
+    ]
+    user_not_line = ""
+    if allow_users:
+        escaped_users = "|".join(re.escape(u) for u in allow_users)
+        user_not_line = f'\n\t\tnot header_regexp maint_user X-Authentik-Username "^(?i)({escaped_users})$"'
+
+    maint_matchers = (
+        "\t@maintenance_api_blocked {\n"
+        "\t\tpath /sensorhub/* /api/*\n"
+        '\t\tnot header_regexp maint_group X-Authentik-Groups "(^|\\|)\\s*authentik Admins\\s*(\\||$)"'
+        f"{user_not_line}\n"
+        "\t}\n"
+        "\t@maintenance_page_blocked {\n"
+        "\t\tnot path /sensorhub/* /api/*\n"
+        '\t\tnot header_regexp maint_group X-Authentik-Groups "(^|\\|)\\s*authentik Admins\\s*(\\||$)"'
+        f"{user_not_line}\n"
+        "\t}"
+    )
+
+    api_json = json.dumps(
+        {
+            "status": "maintenance",
+            "site": slug,
+            "displayName": display_name,
+            "message": maint_reason,
+        },
+        ensure_ascii=True,
+    )
+    # Escape backticks/braces so Caddyfile placeholder evaluation never interprets user text
+    api_json_safe = api_json.replace("`", "'").replace("{", "\\{").replace("}", "\\}")
+    esc_display = html.escape(display_name, quote=True).replace("{", "&#123;").replace("}", "&#125;")
+    esc_reason = html.escape(maint_reason, quote=True).replace("{", "&#123;").replace("}", "&#125;")
+    esc_host = html.escape(f"{slug}.{domain}", quote=True)
+    esc_hub = html.escape(domain, quote=True)
+
+    maint_html = (
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "  <meta charset=\"utf-8\">\n"
+        "  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+        "  <meta http-equiv=\"refresh\" content=\"30\">\n"
+        f"  <title>{esc_display} — Down for Testing / Maintenance</title>\n"
+        "  <style>\n"
+        "    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1220;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:24px}\n"
+        "    .card{max-width:560px;width:100%;background:#111c32;border:1px solid #f59e0b66;border-radius:14px;padding:28px 32px;box-shadow:0 20px 50px rgba(0,0,0,.45)}\n"
+        "    .pill{display:inline-block;background:#f59e0b22;color:#fbbf24;border:1px solid #f59e0b66;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}\n"
+        "    h1{margin:14px 0 8px;font-size:24px;color:#f8fafc}\n"
+        "    .host{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#94a3b8;margin-bottom:18px}\n"
+        "    .reason{background:#0b1220;border-left:3px solid #f59e0b;border-radius:6px;padding:12px 14px;color:#fde68a;font-size:15px;line-height:1.5;margin-bottom:18px}\n"
+        "    p{margin:0 0 12px;color:#cbd5e1;font-size:14px;line-height:1.6}\n"
+        "    .actions{margin-top:20px;display:flex;gap:12px;flex-wrap:wrap}\n"
+        "    a{display:inline-block;padding:9px 16px;border-radius:8px;text-decoration:none;font-size:14px;font-weight:600;background:#1e293b;color:#f8fafc;border:1px solid #334155}\n"
+        "    a:hover{background:#334155}\n"
+        "  </style>\n"
+        "</head>\n"
+        "<body>\n"
+        "  <main class=\"card\" role=\"status\" aria-live=\"polite\">\n"
+        "    <span class=\"pill\">Down &middot; Testing / Maintenance</span>\n"
+        f"    <h1>{esc_display} is Temporarily Unavailable</h1>\n"
+        f"    <div class=\"host\">{esc_host}</div>\n"
+        f"    <div class=\"reason\">{esc_reason}</div>\n"
+        "    <p>This OSCAR portal is currently restricted to Hub Administrators while maintenance or automated regression testing is running.</p>\n"
+        "    <p>This page checks automatically every 30 seconds and will return to normal as soon as testing completes.</p>\n"
+        "    <div class=\"actions\">\n"
+        f"      <a href=\"https://{esc_hub}/\">Return to OSCAR Hub Portal</a>\n"
+        "    </div>\n"
+        "  </main>\n"
+        "</body>\n"
+        "</html>"
+    )
+
+    maint_fed_guard = (
+        '\t\t\theader Content-Type "application/json; charset=utf-8"\n'
+        '\t\t\theader Retry-After "300"\n'
+        '\t\t\theader Cache-Control "no-store, no-cache, must-revalidate"\n'
+        f"\t\t\trespond `{api_json_safe}` 503"
+    )
+
+    maint_guard = (
+        "\t\t\t\thandle @maintenance_api_blocked {\n"
+        '\t\t\t\t\theader Content-Type "application/json; charset=utf-8"\n'
+        '\t\t\t\t\theader Retry-After "300"\n'
+        '\t\t\t\t\theader Cache-Control "no-store, no-cache, must-revalidate"\n'
+        f"\t\t\t\t\trespond `{api_json_safe}` 503\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\thandle @maintenance_page_blocked {\n"
+        '\t\t\t\t\theader Content-Type "text/html; charset=utf-8"\n'
+        '\t\t\t\t\theader Retry-After "300"\n'
+        '\t\t\t\t\theader Cache-Control "no-store, no-cache, must-revalidate"\n'
+        "\t\t\t\t\trespond <<OSCAR_MAINT_HTML\n"
+        f"{maint_html}\n"
+        "OSCAR_MAINT_HTML 503\n"
+        "\t\t\t\t}\n"
+        '\t\t\t\theader X-Oscar-Maintenance-Bypass "1"'
+    )
+
+    maint_sb_matchers = (
+        "\t@maintenance_sb_blocked {\n"
+        '\t\tnot header_regexp maint_sb_group X-Authentik-Groups "(^|\\|)\\s*authentik Admins\\s*(\\||$)"'
+        f"{user_not_line.replace('maint_user', 'maint_sb_user')}\n"
+        "\t}"
+    )
+    maint_sb_guard = (
+        "\t\thandle @maintenance_sb_blocked {\n"
+        '\t\t\theader Content-Type "text/html; charset=utf-8"\n'
+        '\t\t\theader Retry-After "300"\n'
+        '\t\t\theader Cache-Control "no-store, no-cache, must-revalidate"\n'
+        "\t\t\trespond <<OSCAR_MAINT_HTML\n"
+        f"{maint_html}\n"
+        "OSCAR_MAINT_HTML 503\n"
+        "\t\t}\n"
+        '\t\theader X-Oscar-Maintenance-Bypass "1"'
+    )
+
 out_lines = []
 for line in lines:
     if line == "__TRUSTED_SECRET_HEADER_LINE__":
         if secret_line:
             out_lines.append(secret_line)
+        continue
+    if line == "__MAINTENANCE_MATCHERS_BLOCK__":
+        if maint_matchers:
+            out_lines.append(maint_matchers)
+        continue
+    if line == "__MAINTENANCE_FEDERATION_GUARD__":
+        if maint_fed_guard:
+            out_lines.append(maint_fed_guard)
+        continue
+    if line == "__MAINTENANCE_GUARD_BLOCK__":
+        if maint_guard:
+            out_lines.append(maint_guard)
+        continue
+    if line == "__MAINTENANCE_SANDBOX_MATCHERS_BLOCK__":
+        if maint_sb_matchers:
+            out_lines.append(maint_sb_matchers)
+        continue
+    if line == "__MAINTENANCE_SANDBOX_GUARD_BLOCK__":
+        if maint_sb_guard:
+            out_lines.append(maint_sb_guard)
         continue
     out_lines.append(
         line.replace("__SITE_SLUG__", slug)
@@ -696,7 +871,7 @@ PY
 }
 
 render_all_site_caddyfiles() {
-    local hub_domain admin_email esc_domain esc_email site_file slug display trusted scope
+    local hub_domain admin_email esc_domain esc_email site_file slug display trusted scope m_mode m_reason m_allow
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
     esc_domain=$(escape_sed_replacement "$hub_domain")
@@ -714,8 +889,11 @@ render_all_site_caddyfiles() {
         display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
         trusted=$(read_kv "$site_file" WITH_TRUSTED_HEADERS)
         scope=$(read_kv "$site_file" TUNNEL_SECRET_SCOPE)
+        m_mode=$(read_kv "$site_file" MAINTENANCE_MODE)
+        m_reason=$(read_kv "$site_file" MAINTENANCE_REASON)
+        m_allow=$(read_kv "$site_file" MAINTENANCE_ALLOW_USERS)
         [[ -n $slug ]] && valid_slug "$slug" || continue
-        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "$scope"
+        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "$scope" "${m_mode:-false}" "$m_reason" "$m_allow"
     done
 }
 
@@ -1063,6 +1241,12 @@ Commands:
                      <site-slug>                     Site slug to remove
                      --dry-run                       Preview removal without invoking Docker/Headscale
 
+  maintenance      Toggle per-site Testing / Maintenance Mode (non-Hub-Admins see a 503 Down/Testing page; Hub Admins bypass)
+                   Usage:
+                     maintenance on <site-slug> [--reason "..."] [--allow-users "u1,u2"] [--dry-run]
+                     maintenance off <site-slug> [--dry-run]
+                     maintenance status [site-slug]
+
   invite-user      Create/update an Authentik user, assign OSCAR role group, and print a 2-step Passkey + Video #34 email
                    Options:
                      <username>                      Lowercase username (e.g. j.rivera)
@@ -1398,7 +1582,7 @@ PY
     for processing in "${staged_reqs[@]}"; do
         [[ -f $processing && ! -L $processing ]] || continue
 
-        local job_id action requested_by created_at p_slug p_display p_expire p_trusted p_filename p_pull
+        local job_id action requested_by created_at p_slug p_display p_expire p_trusted p_filename p_pull p_enabled p_reason p_allow_users
         eval "$(python3 - "$processing" <<'PY'
 import json, os, shlex, stat, sys
 path = sys.argv[1]
@@ -1430,6 +1614,9 @@ vals = {
     "p_trusted": "true" if params.get("withTrustedHeaders", True) else "false",
     "p_filename": str(params.get("filename") or ""),
     "p_pull": "true" if params.get("pullRepo", True) else "false",
+    "p_enabled": "true" if params.get("enabled", False) else "false",
+    "p_reason": str(params.get("reason") or ""),
+    "p_allow_users": str(params.get("allowUsers") or ""),
 }
 for k, v in vals.items():
     print(f"{k}={shlex.quote(v)}")
@@ -1540,6 +1727,19 @@ PY
                     rc=1
                 else
                     bash "$repo_root/oscar-hub.sh" remove-site "$p_slug" >"$log_file" 2>&1 || rc=$?
+                fi
+                ;;
+            set-maintenance)
+                if ! valid_slug "$p_slug" || [[ ! -f "$sites_dir/$p_slug.env" ]]; then
+                    printf 'Rejected invalid or unknown site slug for set-maintenance.\n' >"$log_file"
+                    rc=1
+                elif [[ $p_enabled == true ]]; then
+                    local m_args=(on "$p_slug")
+                    [[ -n $p_reason ]] && m_args+=(--reason "$p_reason")
+                    [[ -n $p_allow_users ]] && m_args+=(--allow-users "$p_allow_users")
+                    bash "$repo_root/oscar-hub.sh" maintenance "${m_args[@]}" >"$log_file" 2>&1 || rc=$?
+                else
+                    bash "$repo_root/oscar-hub.sh" maintenance off "$p_slug" >"$log_file" 2>&1 || rc=$?
                 fi
                 ;;
             backup)
@@ -1816,7 +2016,7 @@ cmd_add_site() {
         secret_scope="per-site"
         rm -f -- "$per_site_secret_file"
         ensure_secret_file "$per_site_secret_file" 24 >/dev/null
-    elif [[ -f $existing_env ]]; then
+    elif [[ -f $existing_env && ! -L $existing_env ]]; then
         local prior_scope
         prior_scope=$(read_kv "$existing_env" TUNNEL_SECRET_SCOPE)
         if [[ $prior_scope == "per-site" || ( -s $per_site_secret_file && ! -L $per_site_secret_file ) ]]; then
@@ -1830,25 +2030,37 @@ cmd_add_site() {
         ensure_secret_file "$per_site_secret_file" 24 >/dev/null
     fi
 
-    local key_expires_epoch=""
+    local key_expires_epoch="" prev_maint_mode="" prev_maint_reason="" prev_maint_allow="" prev_maint_updated=""
+    if [[ -f $existing_env && ! -L $existing_env ]]; then
+        prev_maint_mode=$(read_kv "$existing_env" MAINTENANCE_MODE)
+        prev_maint_reason=$(read_kv "$existing_env" MAINTENANCE_REASON)
+        prev_maint_allow=$(read_kv "$existing_env" MAINTENANCE_ALLOW_USERS)
+        prev_maint_updated=$(read_kv "$existing_env" MAINTENANCE_UPDATED_AT)
+    fi
     if [[ $no_mint_key != true ]]; then
         local exp_secs
         exp_secs=$(hs_expiration_to_seconds "$expire_in")
         key_expires_epoch=$(( $(date -u +%s) + exp_secs ))
-    elif [[ -f $existing_env ]]; then
+    elif [[ -f $existing_env && ! -L $existing_env ]]; then
         key_expires_epoch=$(read_kv "$existing_env" KEY_EXPIRES_EPOCH)
     fi
 
-    cat >"$existing_env" <<EOF
-SITE_SLUG=$site_slug
-SITE_DISPLAY_NAME=$display_name
-WITH_TRUSTED_HEADERS=$with_trusted_headers
-TUNNEL_SECRET_SCOPE=$secret_scope
-KEY_EXPIRES_EPOCH=$key_expires_epoch
-EOF
+    {
+        printf 'SITE_SLUG=%s\n' "$site_slug"
+        printf 'SITE_DISPLAY_NAME=%s\n' "$display_name"
+        printf 'WITH_TRUSTED_HEADERS=%s\n' "$with_trusted_headers"
+        printf 'TUNNEL_SECRET_SCOPE=%s\n' "$secret_scope"
+        printf 'KEY_EXPIRES_EPOCH=%s\n' "$key_expires_epoch"
+        if [[ $prev_maint_mode == true ]]; then
+            printf 'MAINTENANCE_MODE=true\n'
+            printf 'MAINTENANCE_REASON=%s\n' "$prev_maint_reason"
+            printf 'MAINTENANCE_ALLOW_USERS=%s\n' "$prev_maint_allow"
+            printf 'MAINTENANCE_UPDATED_AT=%s\n' "$prev_maint_updated"
+        fi
+    } >"$existing_env"
     chmod 0600 "$existing_env"
 
-    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers" "$secret_scope"
+    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers" "$secret_scope" "${prev_maint_mode:-false}" "$prev_maint_reason" "$prev_maint_allow"
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
@@ -2557,6 +2769,118 @@ cmd_upgrade() {
     cmd_status
 }
 
+cmd_maintenance() {
+    require_initialized
+    load_versions
+    local mode=${1:-status}
+    (($# > 0)) && shift || true
+
+    if [[ $mode == status ]]; then
+        local filter_slug=${1:-}
+        local sf slug display m_mode m_reason m_allow m_updated found=false
+        for sf in "$sites_dir"/*.env; do
+            [[ -f $sf ]] || continue
+            slug=$(read_kv "$sf" SITE_SLUG)
+            [[ -n $filter_slug && $slug != "$filter_slug" ]] && continue
+            found=true
+            display=$(read_kv "$sf" SITE_DISPLAY_NAME)
+            m_mode=$(read_kv "$sf" MAINTENANCE_MODE)
+            m_reason=$(read_kv "$sf" MAINTENANCE_REASON)
+            m_allow=$(read_kv "$sf" MAINTENANCE_ALLOW_USERS)
+            m_updated=$(read_kv "$sf" MAINTENANCE_UPDATED_AT)
+            if [[ $m_mode == true ]]; then
+                printf '  %-20s MAINTENANCE ON   reason=%s allowUsers=%s updated=%s (%s)\n' \
+                    "$slug" "${m_reason:-default}" "${m_allow:-authentik-Admins-only}" "${m_updated:-unknown}" "$display"
+            else
+                printf '  %-20s MAINTENANCE OFF  (%s)\n' "$slug" "$display"
+            fi
+        done
+        [[ $found == true ]] || printf '  (no matching sites found)\n'
+        return 0
+    fi
+
+    [[ $mode == on || $mode == off ]] || fail "Usage: oscar-hub.sh maintenance on|off|status <site-slug> [--reason \"...\"] [--allow-users \"u1,u2\"] [--dry-run]"
+
+    local site_slug="" reason="" allow_users="" dry_run="false"
+    while (($# > 0)); do
+        case "$1" in
+            --reason) reason=${2:-}; shift 2 ;;
+            --allow-users|--allow-user) allow_users=${2:-}; shift 2 ;;
+            --dry-run) dry_run="true"; shift ;;
+            -*) fail "Unknown option for maintenance: $1" ;;
+            *)
+                if [[ -z $site_slug ]]; then
+                    site_slug=$1
+                    shift
+                else
+                    fail "Unexpected argument for maintenance: $1"
+                fi
+                ;;
+        esac
+    done
+
+    [[ -n $site_slug ]] || fail "Site slug is required (e.g. ./oscar-hub.sh maintenance $mode north-gate)."
+    valid_slug "$site_slug" || fail "Invalid site slug '$site_slug'."
+    local site_env="$sites_dir/$site_slug.env"
+    [[ -f $site_env && ! -L $site_env ]] || fail "Site '$site_slug' is not registered on this Hub."
+
+    reason=$(printf '%s' "$reason" | tr '\r\n' '  ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    ((${#reason} <= 160)) || fail "Maintenance reason must be <= 160 characters."
+    if [[ -n $allow_users && ! $allow_users =~ ^[A-Za-z0-9._,-]+$ ]]; then
+        fail "Invalid --allow-users list (use comma-separated usernames containing letters, digits, ., _, -)."
+    fi
+
+    local display trusted secret_scope key_expires_epoch now_utc new_mode="false"
+    display=$(read_kv "$site_env" SITE_DISPLAY_NAME)
+    trusted=$(read_kv "$site_env" WITH_TRUSTED_HEADERS)
+    secret_scope=$(read_kv "$site_env" TUNNEL_SECRET_SCOPE)
+    key_expires_epoch=$(read_kv "$site_env" KEY_EXPIRES_EPOCH)
+    [[ -n $display ]] || display="OSCAR Site ($site_slug)"
+    [[ -n $trusted ]] || trusted="true"
+    now_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+    if [[ $mode == on ]]; then
+        new_mode="true"
+        [[ -n $reason ]] || reason="Down for scheduled maintenance / automated testing"
+    else
+        new_mode="false"
+        reason=""
+        allow_users=""
+    fi
+
+    local tmp_env="$site_env.tmp.$$"
+    {
+        printf 'SITE_SLUG=%s\n' "$site_slug"
+        printf 'SITE_DISPLAY_NAME=%s\n' "$display"
+        printf 'WITH_TRUSTED_HEADERS=%s\n' "$trusted"
+        [[ -n $secret_scope ]] && printf 'TUNNEL_SECRET_SCOPE=%s\n' "$secret_scope"
+        [[ -n $key_expires_epoch ]] && printf 'KEY_EXPIRES_EPOCH=%s\n' "$key_expires_epoch"
+        if [[ $new_mode == true ]]; then
+            printf 'MAINTENANCE_MODE=true\n'
+            printf 'MAINTENANCE_REASON=%s\n' "$reason"
+            printf 'MAINTENANCE_ALLOW_USERS=%s\n' "$allow_users"
+            printf 'MAINTENANCE_UPDATED_AT=%s\n' "$now_utc"
+        else
+            printf 'MAINTENANCE_MODE=false\n'
+            printf 'MAINTENANCE_UPDATED_AT=%s\n' "$now_utc"
+        fi
+    } >"$tmp_env"
+    chmod 0600 "$tmp_env"
+    mv -f "$tmp_env" "$site_env"
+
+    render_site_caddyfile "$site_slug" "$display" "$trusted" "$secret_scope" "$new_mode" "$reason" "$allow_users"
+    render_portal_html
+    sync_console_runtime_files
+    reload_caddy_if_running "$dry_run"
+    [[ $dry_run == true ]] || publish_host_status
+
+    if [[ $new_mode == true ]]; then
+        info "Maintenance / Testing Mode ENABLED for '$site_slug' ($display). Non-Hub-Admins will see a 503 Testing/Maintenance page; Hub Admins bypass."
+    else
+        info "Maintenance / Testing Mode DISABLED for '$site_slug' ($display). Normal user access restored."
+    fi
+}
+
 subcommand=${1:-}
 (($# > 0)) && shift || true
 case $subcommand in
@@ -2564,6 +2888,7 @@ case $subcommand in
     init) cmd_init "$@" ;;
     add-site) cmd_add_site "$@" ;;
     remove-site) cmd_remove_site "$@" ;;
+    maintenance) cmd_maintenance "$@" ;;
     invite-user) cmd_invite_user "$@" ;;
     apply-acl) cmd_apply_acl "$@" ;;
     status) cmd_status "$@" ;;

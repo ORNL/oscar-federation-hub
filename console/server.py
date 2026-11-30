@@ -295,12 +295,24 @@ class HubConfig:
                 secret_scope = kv.get("TUNNEL_SECRET_SCOPE", "global").strip().lower()
                 if secret_scope not in ("per-site", "global"):
                     secret_scope = "global"
+                maint_mode = kv.get("MAINTENANCE_MODE", "false").lower() == "true"
+                maint_reason = kv.get("MAINTENANCE_REASON", "").strip()
+                maint_allow = [
+                    u.strip()
+                    for u in kv.get("MAINTENANCE_ALLOW_USERS", "").split(",")
+                    if u.strip()
+                ]
+                maint_updated = kv.get("MAINTENANCE_UPDATED_AT", "").strip()
                 wg_host = f"oscar-{slug}"
                 peer = node_by_hostname.get(wg_host, {})
                 entry: dict[str, Any] = {
                     "slug": slug,
                     "displayName": display,
                     "withTrustedHeaders": trusted,
+                    "maintenanceMode": maint_mode,
+                    "maintenanceReason": maint_reason,
+                    "maintenanceAllowUsers": maint_allow if include_internal_network else [],
+                    "maintenanceUpdatedAt": maint_updated,
                     "hostname": f"{slug}.{domain}",
                     "consoleUrl": f"https://{slug}.{domain}/",
                     "sandboxUrl": f"https://{slug}-sandbox.{domain}/",
@@ -1596,6 +1608,39 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                             "displayName": site["displayName"],
                             "expireIn": expire_in,
                             "withTrustedHeaders": site["withTrustedHeaders"],
+                        },
+                        user["username"],
+                    )
+                    self._send_json(HTTPStatus.ACCEPTED, job)
+                    return
+
+                m_maint = re.fullmatch(r"/api/hub/admin/sites/([a-z0-9-]+)/maintenance", path)
+                if m_maint:
+                    slug = m_maint.group(1)
+                    if not SLUG_RE.match(slug) or is_reserved_slug(slug):
+                        raise ValueError("Invalid site slug.")
+                    sites = {s["slug"]: s for s in cfg.registered_sites()}
+                    if slug not in sites:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Site not found."})
+                        return
+                    enabled = bool(body.get("enabled", False))
+                    reason = str(body.get("reason") or "").replace("\r", " ").replace("\n", " ").strip()
+                    if len(reason) > 160:
+                        raise ValueError("Maintenance reason must be <= 160 characters.")
+                    allow_raw = body.get("allowUsers", "")
+                    if isinstance(allow_raw, list):
+                        allow_str = ",".join(str(x).strip() for x in allow_raw if str(x).strip())
+                    else:
+                        allow_str = str(allow_raw or "").strip()
+                    if allow_str and not re.fullmatch(r"[A-Za-z0-9._,-]+", allow_str):
+                        raise ValueError("Invalid allowUsers list.")
+                    job = cfg.enqueue_job(
+                        "set-maintenance",
+                        {
+                            "slug": slug,
+                            "enabled": enabled,
+                            "reason": reason,
+                            "allowUsers": allow_str,
                         },
                         user["username"],
                     )

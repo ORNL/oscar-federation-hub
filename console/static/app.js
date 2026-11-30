@@ -282,30 +282,45 @@ function renderSites() {
   }
 
   for (const site of sites) {
+    const inMaintenance = Boolean(site.maintenanceMode);
     const statusBadge = node('span', {
-      className: `badge ${site.online ? 'badge-ok' : 'badge-warn'}`,
-      text: site.online
-        ? `Online${site.wireguardIp ? ` · ${site.wireguardIp}` : ''}`
-        : 'Tunnel Offline',
+      className: `badge ${inMaintenance ? 'badge-warn' : site.online ? 'badge-ok' : 'badge-warn'}`,
+      text: inMaintenance
+        ? 'Down · Testing / Maintenance'
+        : site.online
+          ? `Online${site.wireguardIp ? ` · ${site.wireguardIp}` : ''}`
+          : 'Tunnel Offline',
     });
 
-    const actions = node('div', { className: 'site-actions' }, [
-      node('a', {
-        className: 'btn btn-primary btn-sm',
-        text: 'Open Live Console',
-        attrs: { href: site.consoleUrl },
-      }),
-      node('a', {
-        className: 'btn btn-sandbox btn-sm',
-        text: 'Practice Sandbox',
-        attrs: { href: site.sandboxUrl },
-      }),
-      node('a', {
-        className: 'btn btn-secondary btn-sm',
-        text: 'Sandbox Video #34',
-        attrs: { href: site.video34Url },
-      }),
-    ]);
+    const actions = node(
+      'div',
+      { className: 'site-actions' },
+      inMaintenance && !isAdmin
+        ? [
+            node('button', {
+              className: 'btn btn-secondary btn-sm',
+              text: 'Down for Testing / Maintenance',
+              attrs: { type: 'button', disabled: 'disabled' },
+            }),
+          ]
+        : [
+            node('a', {
+              className: 'btn btn-primary btn-sm',
+              text: inMaintenance ? 'Open Live Console (Admin Bypass)' : 'Open Live Console',
+              attrs: { href: site.consoleUrl },
+            }),
+            node('a', {
+              className: 'btn btn-sandbox btn-sm',
+              text: inMaintenance ? 'Practice Sandbox (Admin Bypass)' : 'Practice Sandbox',
+              attrs: { href: site.sandboxUrl },
+            }),
+            node('a', {
+              className: 'btn btn-secondary btn-sm',
+              text: 'Sandbox Video #34',
+              attrs: { href: site.video34Url },
+            }),
+          ]
+    );
 
     const cardChildren = [
       node('div', { className: 'site-card-top' }, [
@@ -318,10 +333,25 @@ function renderSites() {
           ? [node('span', { className: 'badge badge-info', text: 'Zero-Click SSO' })]
           : []),
       ]),
+      ...(inMaintenance
+        ? [
+            node('div', {
+              className: 'site-meta',
+              text: `Maintenance notice: ${site.maintenanceReason || 'Down for scheduled maintenance / automated testing'}`,
+            }),
+          ]
+        : []),
       actions,
     ];
 
     if (isAdmin) {
+      const maintBtn = node('button', {
+        className: `btn ${inMaintenance ? 'btn-primary' : 'btn-secondary'} btn-xs`,
+        text: inMaintenance ? 'End Maintenance' : 'Testing / Maintenance Mode',
+        attrs: { type: 'button' },
+      });
+      maintBtn.addEventListener('click', () => confirmToggleSiteMaintenance(site));
+
       const rotateBtn = node('button', {
         className: 'btn btn-secondary btn-xs',
         text: 'Rotate Setup Key',
@@ -336,7 +366,7 @@ function renderSites() {
       });
       removeBtn.addEventListener('click', () => confirmRemoveSite(site));
 
-      cardChildren.push(node('div', { className: 'site-admin-row' }, [rotateBtn, removeBtn]));
+      cardChildren.push(node('div', { className: 'site-admin-row' }, [maintBtn, rotateBtn, removeBtn]));
     }
 
     grid.appendChild(node('article', { className: 'site-card' }, cardChildren));
@@ -1004,6 +1034,37 @@ async function startHostJob(method, path, payload, title) {
   } catch (err) {
     showBanner(`Could not start ${title}: ${err.message}`, 'danger');
   }
+}
+
+function confirmToggleSiteMaintenance(site) {
+  const turningOn = !Boolean(site.maintenanceMode);
+  if (turningOn) {
+    const reason = window.prompt(
+      `Enter the notice non-admin users will see on ${site.displayName} while testing or maintenance is running:`,
+      site.maintenanceReason || 'Down for scheduled maintenance / automated regression testing'
+    );
+    if (reason === null) return;
+    startHostJob(
+      'POST',
+      `/api/hub/admin/sites/${encodeURIComponent(site.slug)}/maintenance`,
+      { enabled: true, reason: reason.trim() },
+      `Enable Maintenance (${site.slug})`
+    );
+    return;
+  }
+  openConfirmDialog({
+    title: `End maintenance mode for ${site.displayName}?`,
+    description: `Normal user access to https://${site.hostname} and its Practice Sandbox will resume immediately.`,
+    confirmLabel: 'Restore User Access',
+    onConfirm: async () => {
+      await startHostJob(
+        'POST',
+        `/api/hub/admin/sites/${encodeURIComponent(site.slug)}/maintenance`,
+        { enabled: false },
+        `End Maintenance (${site.slug})`
+      );
+    },
+  });
 }
 
 function confirmRotateSiteKey(site) {

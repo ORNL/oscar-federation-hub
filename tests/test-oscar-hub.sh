@@ -464,7 +464,26 @@ if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site test-s
     exit 1
 fi
 
-printf '8. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
+printf '8. Verifying per-site Maintenance / Testing Mode CLI & Caddyfile rendering...\n'
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site north-gate --display-name "North Gate Portal" --dry-run >/dev/null
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance on north-gate \
+    --reason "Automated regression testing in progress" --allow-users "tyroneharris" --dry-run >/dev/null
+grep -q 'MAINTENANCE_MODE=true' "$state_a/sites/north-gate.env"
+grep -q 'TUNNEL_SECRET_SCOPE=' "$state_a/sites/north-gate.env"
+grep -q '@maintenance_page_blocked' "$state_a/caddy/sites/north-gate.caddy"
+grep -q 'authentik Admins' "$state_a/caddy/sites/north-gate.caddy"
+grep -q 'Automated regression testing in progress' "$state_a/caddy/sites/north-gate.caddy"
+grep -q 'X-Oscar-Maintenance-Bypass' "$state_a/caddy/sites/north-gate.caddy"
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance status north-gate | grep -q 'MAINTENANCE ON'
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance off north-gate --dry-run >/dev/null
+grep -q 'MAINTENANCE_MODE=false' "$state_a/sites/north-gate.env"
+grep -q 'TUNNEL_SECRET_SCOPE=' "$state_a/sites/north-gate.env"
+if grep -q '@maintenance_page_blocked' "$state_a/caddy/sites/north-gate.caddy"; then
+    printf 'FAIL: maintenance guard should be removed when maintenance mode is OFF\n' >&2
+    exit 1
+fi
+
+printf '9. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
 python3 -m unittest discover -s "$repo_root/tests" -p 'test_*.py' -v
 
 printf 'PASS: All oscar-federation-hub contract and security tests succeeded.\n'
