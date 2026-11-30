@@ -385,9 +385,9 @@ function renderSites() {
         })
       );
     }
-  }
-  if (!sites.length) {
-    siteSelect.appendChild(node('option', { text: 'Hub Portal (no site yet)', attrs: { value: '' } }));
+    if (!sites.length) {
+      siteSelect.appendChild(node('option', { text: 'Hub Portal (no site yet)', attrs: { value: '' } }));
+    }
   }
 }
 
@@ -395,6 +395,11 @@ function renderViewerVersions() {
   const strip = el('viewer-versions-grid');
   clear(strip);
   const v = state.overview?.versions || {};
+  const hasVersions = Object.keys(v).length > 0;
+  strip.hidden = !hasVersions;
+  if (!hasVersions) {
+    return;
+  }
   const entries = [
     ['Headscale', v.HEADSCALE_VERSION],
     ['Tailscale', v.TAILSCALE_VERSION],
@@ -627,17 +632,31 @@ function renderAdminStatus() {
     );
   } else {
     for (const b of backups) {
-      const dlLink = node('a', {
-        className: 'btn btn-secondary btn-xs',
-        text: 'Download',
-        attrs: { href: `/api/hub/admin/backups/${encodeURIComponent(b.filename)}/download` },
-      });
+      const actionNodes = [];
+      if (b.downloadable !== false && String(b.filename || '').endsWith('.tar.gz.enc')) {
+        actionNodes.push(
+          node('a', {
+            className: 'btn btn-secondary btn-xs',
+            text: 'Download (.enc)',
+            attrs: { href: `/api/hub/admin/backups/${encodeURIComponent(b.filename)}/download` },
+          })
+        );
+      } else {
+        actionNodes.push(
+          node('span', {
+            className: 'badge badge-neutral',
+            text: 'SSH Only (Unencrypted)',
+            attrs: { title: 'Unencrypted backups stay root-only on the Hub host; create a new encrypted backup for browser download.' },
+          })
+        );
+      }
       const restoreBtn = node('button', {
         className: 'btn btn-danger-outline btn-xs',
         text: 'Restore',
         attrs: { type: 'button' },
       });
       restoreBtn.addEventListener('click', () => confirmRestoreBackup(b));
+      actionNodes.push(restoreBtn);
 
       btbody.appendChild(
         node('tr', {}, [
@@ -645,7 +664,7 @@ function renderAdminStatus() {
           node('td', { attrs: { 'data-label': 'Created' }, text: b.createdAt }),
           node('td', { attrs: { 'data-label': 'Size' }, text: formatBytes(b.sizeBytes) }),
           node('td', { attrs: { 'data-label': 'Actions' } }, [
-            node('div', { className: 'row-actions' }, [dlLink, restoreBtn]),
+            node('div', { className: 'row-actions' }, actionNodes),
           ]),
         ])
       );
@@ -1152,10 +1171,12 @@ function wireEvents() {
     try {
       const secrets = await api('POST', '/api/hub/admin/sso-secrets', {});
       clear(box);
-      const entries = [
-        ['Tunnel Shared Secret (X-Oscar-Tunnel-Secret)', secrets.tunnelSharedSecret],
-        ['OIDC Client Secret', secrets.oidcClientSecret],
-      ];
+      const entries = [];
+      const perSite = secrets.siteTunnelSecrets || {};
+      for (const [slug, val] of Object.entries(perSite)) {
+        entries.push([`Per-Site Tunnel Secret (${slug})`, val]);
+      }
+      entries.push(['OIDC Client Secret', secrets.oidcClientSecret]);
       for (const [label, value] of entries) {
         const inp = node('input', { attrs: { type: 'text', readonly: '', value: value || '' } });
         const copyBtn = node('button', {
@@ -1324,7 +1345,7 @@ function wireEvents() {
 
   const csvEscapeSafe = (value) => {
     let s = String(value ?? '');
-    if (/^[=+\-@\t\r]/.test(s)) {
+    if (/^[\s]*[=+\-@|]/.test(s) || /^[\t\r\n]/.test(s)) {
       s = `'${s}`;
     }
     if (/[",\r\n]/.test(s)) {

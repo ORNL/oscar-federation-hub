@@ -66,8 +66,10 @@ entries:
         - !Find [authentik_providers_oauth2.scopemapping, [managed, goauthentik.io/providers/oauth2/scope-profile]]
         - !KeyOf scope-oscar-groups
       redirect_uris:
+        # Restrict interactive OIDC callbacks strictly to non-sandbox OSCAR site hostnames
+        # (explicitly excludes *-sandbox and Hub control-plane subdomains).
         - matching_mode: regex
-          url: '^https://[a-z0-9-]+\.__HUB_DOMAIN_ESCAPED__/login/oidc/callback$'
+          url: '^https://(?!(?:auth|vpn|portal|console|api|www|hub-gateway)\.)(?![a-z0-9-]+-sandbox\.)[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?\.__HUB_DOMAIN_ESCAPED__/login/oidc/callback$'
 
   - model: authentik_core.application
     id: app-oscar-federation
@@ -91,7 +93,7 @@ entries:
       external_host: "https://auth.__HUB_DOMAIN__"
       cookie_domain: "__HUB_DOMAIN__"
       intercept_header_auth: false
-      access_token_validity: "hours=24"
+      access_token_validity: "__FORWARD_AUTH_VALIDITY__"
       refresh_token_validity: "days=30"
 
   - model: authentik_core.application
@@ -122,6 +124,17 @@ entries:
     identifiers:
       policy: !KeyOf policy-oscar-require-role-group
       target: !KeyOf app-oscar-ztna-edge
+      order: 0
+    attrs:
+      enabled: true
+      negate: false
+      timeout: 30
+
+  # Enforce the same OSCAR RBAC group requirement on interactive OIDC SSO logins
+  - model: authentik_policies.policybinding
+    identifiers:
+      policy: !KeyOf policy-oscar-require-role-group
+      target: !KeyOf app-oscar-federation
       order: 0
     attrs:
       enabled: true
@@ -178,7 +191,7 @@ entries:
     attrs:
       friendly_name: "OSCAR SSO Passkey"
       resident_key_requirement: required
-      user_verification: preferred
+      user_verification: __WEBAUTHN_UV__
       configure_flow: !Find [authentik_flows.flow, [slug, default-authenticator-webauthn-setup]]
 
   - model: authentik_flows.flowstagebinding
@@ -240,7 +253,7 @@ entries:
       device_classes:
         - webauthn
       not_configured_action: deny
-      webauthn_user_verification: preferred
+      webauthn_user_verification: __WEBAUTHN_UV__
 
   - model: authentik_flows.flowstagebinding
     identifiers:

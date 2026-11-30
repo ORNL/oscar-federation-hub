@@ -9,9 +9,11 @@
 
 (oscar_security_headers) {
 	header {
+		defer
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "no-referrer"
+		?Permissions-Policy "camera=(), geolocation=(), microphone=()"
 		-Server
 	}
 }
@@ -22,9 +24,22 @@
 	request_header -X-Hub-Internal-Secret
 }
 
+(oscar_reject_unsafe_paths) {
+	# Block path-parameter (;), dot-segment traversal (..), and encoded separator/semicolon
+	# parser-differential tricks in the path component before auth/routing matchers.
+	@unsafe_path expression `{http.request.orig_uri}.split("?")[0].matches("(?i)(;|\\.\\.|%2e|%2f|%3b|%5c|\\\\)") || {http.request.uri.path}.matches("(?i)(;|\\.\\.|%2e|%2f|%3b|%5c|\\\\)")`
+	handle @unsafe_path {
+		respond "Bad Request" 400
+	}
+}
+
 (oscar_authentik_forward_auth) {
 	route {
 		import oscar_strip_spoofed_identity
+		# Never expose Authentik's internal outpost forward-auth decision endpoints externally.
+		handle /outpost.goauthentik.io/auth/* {
+			respond 404
+		}
 		handle /outpost.goauthentik.io/* {
 			reverse_proxy http://authentik-server:9000 {
 				header_up Host {http.request.host}
@@ -34,7 +49,6 @@
 		forward_auth http://authentik-server:9000 {
 			uri /outpost.goauthentik.io/auth/caddy
 			copy_headers X-Authentik-Username X-Authentik-Groups X-Authentik-Email X-Authentik-Name X-Authentik-Uid
-			trusted_proxies private_ranges
 		}
 	}
 }
@@ -52,9 +66,19 @@ vpn.__HUB_DOMAIN__ {
 # 2. Authentik Identity Provider (Passkeys, OIDC, Forward-Auth Outpost & Admin Console)
 auth.__HUB_DOMAIN__ {
 	import oscar_security_headers
-	reverse_proxy http://authentik-server:9000 {
-		header_up Host {http.request.host}
-		header_up X-Forwarded-Proto https
+	header {
+		defer
+		?X-Frame-Options "DENY"
+		?Content-Security-Policy "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+	}
+	handle /outpost.goauthentik.io/auth/* {
+		respond 404
+	}
+	handle {
+		reverse_proxy http://authentik-server:9000 {
+			header_up Host {http.request.host}
+			header_up X-Forwarded-Proto https
+		}
 	}
 }
 
@@ -62,6 +86,7 @@ auth.__HUB_DOMAIN__ {
 __HUB_DOMAIN__ {
 	import oscar_security_headers
 	route {
+		import oscar_reject_unsafe_paths
 		import oscar_authentik_forward_auth
 		reverse_proxy http://hub-console:8090 {
 			header_up Host {http.request.host}

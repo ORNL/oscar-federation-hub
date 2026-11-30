@@ -15,6 +15,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -32,12 +33,58 @@ from compatibility import (
     parse_kv_file,
 )
 
-SLUG_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$")
-USERNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$")
-EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
-EXPIRATION_RE = re.compile(r"^[1-9][0-9]*(m|h|d)$")
-BACKUP_FILE_RE = re.compile(r"^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$")
-JOB_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}$")
+SLUG_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\Z")
+USERNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?\Z")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\Z")
+EXPIRATION_RE = re.compile(r"^[1-9][0-9]*(m|h|d)\Z")
+BACKUP_FILE_RE = re.compile(r"^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.enc)?\Z")
+JOB_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}\Z")
+
+RESERVED_SLUGS = frozenset(
+    {
+        "hub-gateway",
+        "oscar-hub-gateway",
+        "auth",
+        "vpn",
+        "portal",
+        "console",
+        "api",
+        "www",
+        "admin",
+        "headscale",
+        "authentik",
+        "caddy",
+        "sandbox",
+        "status",
+        "healthz",
+        "metrics",
+    }
+)
+
+
+class SafeUpstreamError(RuntimeError):
+    """Error carrying a sanitized, user-safe message suitable for HTTP 502 responses."""
+
+
+def is_reserved_slug(slug: str) -> bool:
+    low = (slug or "").strip().lower()
+    return low in RESERVED_SLUGS or low.endswith("-sandbox") or low.startswith("oscar-hub-")
+
+
+def validate_site_slug(slug: str) -> None:
+    if not SLUG_RE.match(slug):
+        raise ValueError("Invalid site slug (use lowercase letters, digits, and hyphens).")
+    if is_reserved_slug(slug):
+        raise ValueError(f"Site slug '{slug}' is reserved and cannot be used.")
+
+
+def validate_display_name(raw_name: str, fallback: str, *, max_len: int = 100) -> str:
+    value = str(raw_name or "").strip() or fallback
+    if len(value) > max_len:
+        raise ValueError(f"Display name must be <= {max_len} characters.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("Display name cannot contain control characters or newlines.")
+    return value
 
 OSCAR_ROLE_TO_GROUP = {
     "admin": "oscar-admins",
@@ -112,8 +159,9 @@ def atomic_write_json(path: Path, payload: Any) -> None:
 def parse_groups_header(raw: str) -> set[str]:
     if not raw:
         return set()
-    parts = re.split(r"[|,]", raw)
-    return {p.strip() for p in parts if p.strip()}
+    # Authentik forward-auth joins groups strictly with '|'; never split on ',' to prevent
+    # a group containing a comma from forging another group name.
+    return {p.strip() for p in raw.split("|") if p.strip()}
 
 
 def role_from_groups(groups: set[str]) -> str:
@@ -123,7 +171,7 @@ def role_from_groups(groups: set[str]) -> str:
         return "operator"
     if "oscar-viewers" in groups:
         return "viewer"
-    return "viewer"
+    return "none"
 
 
 def is_hub_admin(groups: set[str]) -> bool:
@@ -179,8 +227,37 @@ class HubConfig:
     def authentik_token(self) -> str:
         return read_text_safe(self.secrets_dir / "authentik-api-token.txt")
 
-    def tunnel_shared_secret(self) -> str:
-        return read_text_safe(self.secrets_dir / "oscar-tunnel-shared-secret.txt")
+    def site_tunnel_secrets(self) -> dict[str, str]:
+        """Read per-site tunnel shared secrets mirrored read-only by oscar-hub.sh."""
+        out: dict[str, str] = {}
+        per_site_dir = self.secrets_dir / "site-tunnel-secrets"
+        if not per_site_dir.is_dir() or per_site_dir.is_symlink():
+            return out
+        for path in sorted(per_site_dir.glob("*.txt")):
+            if path.is_symlink():
+                continue
+            slug = path.stem.lower()
+            if not SLUG_RE.match(slug) or is_reserved_slug(slug):
+                continue
+            try:
+                fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+                        continue
+                    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                        val = fh.read().strip()
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    continue
+            except OSError:
+                continue
+            if val:
+                out[slug] = val
+        return out
 
     def oidc_client_secret(self) -> str:
         return read_text_safe(self.secrets_dir / "oidc-client-secret.txt")
@@ -189,7 +266,7 @@ class HubConfig:
         data = read_json_safe(self.console_dir / "status.json", default={})
         return data if isinstance(data, dict) else {}
 
-    def registered_sites(self) -> list[dict[str, Any]]:
+    def registered_sites(self, *, include_internal_network: bool = True) -> list[dict[str, Any]]:
         domain = self.hub_domain()
         host_status = self.host_status()
         wg_nodes = host_status.get("wireguardNodes", [])
@@ -204,9 +281,11 @@ class HubConfig:
         sites: list[dict[str, Any]] = []
         if self.sites_dir.is_dir():
             for path in sorted(self.sites_dir.glob("*.env")):
+                if path.is_symlink():
+                    continue
                 kv = parse_kv_file(read_text_safe(path))
                 slug = kv.get("SITE_SLUG", "").strip().lower()
-                if not slug or not SLUG_RE.match(slug):
+                if not slug or not SLUG_RE.match(slug) or is_reserved_slug(slug):
                     continue
                 display = kv.get("SITE_DISPLAY_NAME") or f"OSCAR Site ({slug})"
                 trusted = kv.get("WITH_TRUSTED_HEADERS", "true").lower() == "true"
@@ -220,51 +299,70 @@ class HubConfig:
                 maint_updated = kv.get("MAINTENANCE_UPDATED_AT", "").strip()
                 wg_host = f"oscar-{slug}"
                 peer = node_by_hostname.get(wg_host, {})
-                sites.append(
-                    {
-                        "slug": slug,
-                        "displayName": display,
-                        "withTrustedHeaders": trusted,
-                        "maintenanceMode": maint_mode,
-                        "maintenanceReason": maint_reason,
-                        "maintenanceAllowUsers": maint_allow,
-                        "maintenanceUpdatedAt": maint_updated,
-                        "hostname": f"{slug}.{domain}",
-                        "consoleUrl": f"https://{slug}.{domain}/",
-                        "sandboxUrl": f"https://{slug}-sandbox.{domain}/",
-                        "video34Url": f"https://{slug}.{domain}/video-guides/index.html#34-start-training-sandbox-and-academy",
-                        "wireguardHostname": wg_host,
-                        "online": bool(peer.get("online", False)),
-                        "wireguardIp": peer.get("ipv4", ""),
-                        "lastSeen": peer.get("lastSeen", ""),
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "slug": slug,
+                    "displayName": display,
+                    "withTrustedHeaders": trusted,
+                    "maintenanceMode": maint_mode,
+                    "maintenanceReason": maint_reason,
+                    "maintenanceAllowUsers": maint_allow if include_internal_network else [],
+                    "maintenanceUpdatedAt": maint_updated,
+                    "hostname": f"{slug}.{domain}",
+                    "consoleUrl": f"https://{slug}.{domain}/",
+                    "sandboxUrl": f"https://{slug}-sandbox.{domain}/",
+                    "video34Url": f"https://{slug}.{domain}/video-guides/index.html#34-start-training-sandbox-and-academy",
+                    "wireguardHostname": wg_host if include_internal_network else "",
+                    "online": bool(peer.get("online", False)),
+                    "wireguardIp": peer.get("ipv4", "") if include_internal_network else "",
+                    "lastSeen": peer.get("lastSeen", "") if include_internal_network else "",
+                }
+                if include_internal_network:
+                    entry["tunnelSecretScope"] = "per-site"
+                sites.append(entry)
         return sites
 
     def list_backups(self) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        if not self.backups_dir.is_dir():
-            return items
-        for path in sorted(self.backups_dir.glob("oscar-hub-backup-*.tar.gz"), reverse=True):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if not BACKUP_FILE_RE.match(path.name):
-                continue
-            try:
-                st = path.stat()
-            except OSError:
-                continue
-            created = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-            items.append(
-                {
+        by_name: dict[str, dict[str, Any]] = {}
+        # Merge host-agent-published backup metadata (lets root-only unencrypted legacy
+        # backups remain visible for restore without granting hub-console read access).
+        host_backups = self.host_status().get("backups", [])
+        if isinstance(host_backups, list):
+            for entry in host_backups:
+                if not isinstance(entry, dict):
+                    continue
+                fname = str(entry.get("filename") or "")
+                if not BACKUP_FILE_RE.match(fname):
+                    continue
+                encrypted = fname.endswith(".tar.gz.enc")
+                by_name[fname] = {
+                    "filename": fname,
+                    "sizeBytes": int(entry.get("sizeBytes") or 0),
+                    "createdAt": str(entry.get("createdAt") or ""),
+                    "encrypted": encrypted,
+                    "downloadable": encrypted,
+                }
+        if self.backups_dir.is_dir():
+            for path in sorted(self.backups_dir.glob("oscar-hub-backup-*"), reverse=True):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if not BACKUP_FILE_RE.match(path.name):
+                    continue
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                created = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                encrypted = path.name.endswith(".tar.gz.enc")
+                by_name[path.name] = {
                     "filename": path.name,
                     "sizeBytes": st.st_size,
                     "createdAt": created,
+                    "encrypted": encrypted,
+                    "downloadable": encrypted,
                 }
-            )
-        return items
+        return [by_name[k] for k in sorted(by_name.keys(), reverse=True)]
 
     def list_recent_jobs(self, limit: int = 12) -> list[dict[str, Any]]:
         if not self.jobs_dir.is_dir():
@@ -321,7 +419,7 @@ class HubConfig:
     ) -> Any:
         token = self.authentik_token()
         if not token:
-            raise RuntimeError("Authentik API token is not configured on the Hub.")
+            raise SafeUpstreamError("Authentik API token is not configured on the Hub.")
         url = f"{self.authentik_api_base}{path}"
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -339,8 +437,11 @@ class HubConfig:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise RuntimeError(f"Authentik API HTTP {exc.code}: {body}") from exc
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+            sys.stderr.write(
+                f"[hub-console] Authentik API error {method} {path} -> HTTP {exc.code}: {body!r}\n"
+            )
+            raise SafeUpstreamError(f"Authentik API request failed (HTTP {exc.code}).") from exc
 
     def _oscar_group_pks(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -515,27 +616,64 @@ class HubConfig:
         query = f"?{parsed.query}" if parsed.query else ""
         return f"https://auth.{self.hub_domain()}{path}{query}"
 
+    @staticmethod
+    def _is_protected_system_account(user: dict[str, Any]) -> bool:
+        uname = str(user.get("username") or "").strip().lower()
+        return (
+            uname == "akadmin"
+            or uname.startswith("ak-outpost-")
+            or user.get("type") == "service_account"
+        )
+
+    def _revoke_user_sessions(self, pk: int, uname: str) -> int:
+        revoked_sessions = 0
+        if not uname:
+            return 0
+        try:
+            sess = self.authentik_request(
+                "GET",
+                f"/core/authenticated_sessions/?user__username={urllib.parse.quote(uname)}&page_size=100",
+            )
+            for item in sess.get("results", []) if isinstance(sess, dict) else []:
+                # Strict double-check: never revoke another user's session even if query filtering changes
+                if item.get("user") != pk:
+                    continue
+                suuid = item.get("uuid")
+                if suuid:
+                    try:
+                        self.authentik_request(
+                            "DELETE", f"/core/authenticated_sessions/{suuid}/"
+                        )
+                        revoked_sessions += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return revoked_sessions
+
     def invite_user(self, payload: dict[str, Any]) -> dict[str, Any]:
         username = str(payload.get("username") or "").strip().lower()
         email = str(payload.get("email") or "").strip()
-        display_name = str(payload.get("name") or "").strip() or username
+        display_name = validate_display_name(str(payload.get("name") or ""), username)
         role = str(payload.get("role") or "operator").strip().lower()
         site_slug = str(payload.get("siteSlug") or "").strip().lower()
 
         if not USERNAME_RE.match(username):
             raise ValueError("Invalid username (use lowercase letters, digits, dots, underscores, or hyphens).")
+        if username == "akadmin" or username.startswith("ak-outpost-"):
+            raise ValueError("Protected bootstrap and outpost accounts cannot be modified via user invite.")
         if not EMAIL_RE.match(email):
             raise ValueError("Please enter a valid email address.")
         if role not in OSCAR_ROLE_TO_GROUP:
             raise ValueError("Role must be admin, operator, or viewer.")
-        if site_slug and not SLUG_RE.match(site_slug):
-            raise ValueError("Invalid site slug.")
+        if site_slug:
+            validate_site_slug(site_slug)
 
         group_pks = self._oscar_group_pks()
         target_group_name = OSCAR_ROLE_TO_GROUP[role]
         target_pk = group_pks.get(target_group_name)
         if not target_pk:
-            raise RuntimeError(f"Authentik group '{target_group_name}' was not found.")
+            raise SafeUpstreamError(f"Authentik group '{target_group_name}' was not found.")
         oscar_pk_set = set(group_pks.values())
 
         existing = self.authentik_request(
@@ -544,8 +682,11 @@ class HubConfig:
 
         if existing:
             user = existing[0]
+            if self._is_protected_system_account(user) or user.get("is_superuser"):
+                raise ValueError("Protected superuser or service accounts cannot be modified via user invite.")
             uid = user["pk"]
-            kept_groups = [g for g in (user.get("groups") or []) if g not in oscar_pk_set]
+            prior_groups = list(user.get("groups") or [])
+            kept_groups = [g for g in prior_groups if g not in oscar_pk_set]
             kept_groups.append(target_pk)
             self.authentik_request(
                 "PATCH",
@@ -557,6 +698,8 @@ class HubConfig:
                     "groups": kept_groups,
                 },
             )
+            if set(prior_groups) != set(kept_groups):
+                self._revoke_user_sessions(uid, username)
             created = False
         else:
             user = self.authentik_request(
@@ -584,7 +727,7 @@ class HubConfig:
         )
         link = str(rec.get("link") or "")
         if not link:
-            raise RuntimeError("Authentik did not return a recovery link.")
+            raise SafeUpstreamError("Authentik did not return a recovery link.")
         link = self._normalize_public_auth_url(link)
 
         pkg = self.build_onboarding_package(
@@ -613,8 +756,8 @@ class HubConfig:
         if len(raw_users) > 100:
             raise ValueError("Bulk invite is limited to 100 users per batch.")
         default_site_slug = str(payload.get("siteSlug") or "").strip().lower()
-        if default_site_slug and not SLUG_RE.match(default_site_slug):
-            raise ValueError("Invalid site slug.")
+        if default_site_slug:
+            validate_site_slug(default_site_slug)
 
         created_count = 0
         updated_count = 0
@@ -694,9 +837,13 @@ class HubConfig:
         }
 
     def create_recovery_link(self, pk: int, site_slug: str = "") -> dict[str, Any]:
-        if site_slug and not SLUG_RE.match(site_slug):
-            raise ValueError("Invalid site slug.")
+        if site_slug:
+            validate_site_slug(site_slug)
         user = self.authentik_request("GET", f"/core/users/{pk}/")
+        if self._is_protected_system_account(user):
+            raise ValueError("Cannot generate a Passkey setup link for protected bootstrap or service accounts.")
+        if not user.get("is_active", False):
+            raise ValueError("Cannot generate a Passkey setup link for a suspended/inactive user.")
         uname = str(user.get("username") or "")
         display_name = str(user.get("name") or uname)
         email = str(user.get("email") or "")
@@ -716,7 +863,7 @@ class HubConfig:
         )
         link = str(rec.get("link") or "")
         if not link:
-            raise RuntimeError("Authentik did not return a recovery link.")
+            raise SafeUpstreamError("Authentik did not return a recovery link.")
         link = self._normalize_public_auth_url(link)
 
         pkg = self.build_onboarding_package(
@@ -736,6 +883,8 @@ class HubConfig:
         if role not in OSCAR_ROLE_TO_GROUP:
             raise ValueError("Role must be admin, operator, or viewer.")
         user = self.authentik_request("GET", f"/core/users/{pk}/")
+        if self._is_protected_system_account(user):
+            raise ValueError("Protected bootstrap or service accounts cannot change roles here.")
         uname = str(user.get("username") or "")
         if uname == acting_username and role != "admin":
             raise ValueError("You cannot remove your own Administrator role while signed in.")
@@ -745,41 +894,26 @@ class HubConfig:
         group_pks = self._oscar_group_pks()
         target_pk = group_pks.get(OSCAR_ROLE_TO_GROUP[role])
         if not target_pk:
-            raise RuntimeError(f"Authentik group '{OSCAR_ROLE_TO_GROUP[role]}' was not found.")
+            raise SafeUpstreamError(f"Authentik group '{OSCAR_ROLE_TO_GROUP[role]}' was not found.")
         oscar_pk_set = set(group_pks.values())
-        kept = [g for g in (user.get("groups") or []) if g not in oscar_pk_set]
+        prior_groups = list(user.get("groups") or [])
+        kept = [g for g in prior_groups if g not in oscar_pk_set]
         kept.append(target_pk)
         self.authentik_request("PATCH", f"/core/users/{pk}/", {"groups": kept})
-        return {"pk": pk, "username": uname, "role": role}
+        revoked_sessions = 0
+        if set(prior_groups) != set(kept):
+            revoked_sessions = self._revoke_user_sessions(pk, uname)
+        return {"pk": pk, "username": uname, "role": role, "revokedSessions": revoked_sessions}
 
     def set_user_active(self, pk: int, is_active: bool, acting_username: str) -> dict[str, Any]:
         user = self.authentik_request("GET", f"/core/users/{pk}/")
+        if self._is_protected_system_account(user):
+            raise ValueError("Protected bootstrap or service accounts cannot be modified here.")
         uname = str(user.get("username") or "")
         if not is_active and uname in ("akadmin", acting_username):
             raise ValueError("You cannot suspend your own account or the bootstrap akadmin account.")
         self.authentik_request("PATCH", f"/core/users/{pk}/", {"is_active": bool(is_active)})
-        revoked_sessions = 0
-        if not is_active and uname:
-            try:
-                sess = self.authentik_request(
-                    "GET",
-                    f"/core/authenticated_sessions/?user__username={urllib.parse.quote(uname)}&page_size=100",
-                )
-                for item in sess.get("results", []) if isinstance(sess, dict) else []:
-                    # Strict double-check: never revoke another user's session even if query filtering changes
-                    if item.get("user") != pk:
-                        continue
-                    suuid = item.get("uuid")
-                    if suuid:
-                        try:
-                            self.authentik_request(
-                                "DELETE", f"/core/authenticated_sessions/{suuid}/"
-                            )
-                            revoked_sessions += 1
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+        revoked_sessions = self._revoke_user_sessions(pk, uname) if not is_active else 0
         return {
             "pk": pk,
             "username": uname,
@@ -789,6 +923,8 @@ class HubConfig:
 
     def delete_user(self, pk: int, acting_username: str) -> dict[str, Any]:
         user = self.authentik_request("GET", f"/core/users/{pk}/")
+        if self._is_protected_system_account(user):
+            raise ValueError("Protected bootstrap or service accounts cannot be deleted here.")
         uname = str(user.get("username") or "")
         if uname in ("akadmin", acting_username):
             raise ValueError("You cannot delete your own account or the bootstrap akadmin account.")
@@ -919,9 +1055,56 @@ class HubConfig:
         return result
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with bounded concurrent workers and socket timeout hygiene."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+    max_concurrent_requests = 64
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        bind_and_activate: bool = True,
+    ) -> None:
+        self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_requests)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Content-Length: 39\r\n\r\n"
+                    b'{"error":"Server busy; retry shortly."}'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
 def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
     class HubConsoleHandler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+        # Force HTTP/1.0 + unconditional Connection: close so Caddy never reuses a
+        # keep-alive socket across requests (eliminates HTTP/1.1 response queue poisoning).
+        protocol_version = "HTTP/1.0"
+        timeout = 15.0
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[hub-console] {self.address_string()} - {fmt % args}\n")
@@ -929,7 +1112,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
         def _send_security_headers(self, *, is_api: bool = False) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header("Permissions-Policy", "camera=(), geolocation=(), microphone=()")
@@ -940,19 +1123,28 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
 
         def _send_json(self, status: int, payload: Any) -> None:
             body = json.dumps(payload).encode("utf-8")
+            self.close_connection = True
             self.send_response(status)
             self._send_security_headers(is_api=True)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
-            if int(status) >= 400:
-                # Never leave an unread POST/DELETE body on a pooled HTTP/1.1 keep-alive socket.
-                self.close_connection = True
-                self.send_header("Connection", "close")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_upstream_error(self, exc: Exception) -> None:
+            if isinstance(exc, SafeUpstreamError):
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            sys.stderr.write(f"[hub-console] Upstream error ({type(exc).__name__}): {exc}\n")
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "Upstream Hub service error."})
+
         def _send_static(self, rel_path: str) -> None:
-            target = (cfg.static_dir / rel_path.lstrip("/")).resolve()
+            raw_target = cfg.static_dir / rel_path.lstrip("/")
+            if raw_target.is_symlink():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+            target = raw_target.resolve()
             static_root = cfg.static_dir.resolve()
             if static_root not in target.parents and target != static_root:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -962,16 +1154,57 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 return
             data = target.read_bytes()
             mime = STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
+            self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self._send_security_headers(is_api=False)
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
-        def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or "0")
+        def _validate_request_framing(self, *, allow_body: bool) -> int | None:
+            """Validate Content-Length and reject Transfer-Encoding / smuggled bodies."""
+            self.close_connection = True
+            if self.headers.get_all("Transfer-Encoding"):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Transfer-Encoding is not supported."},
+                )
+                return None
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Duplicate Content-Length header rejected."},
+                )
+                return None
+            length = 0
+            if cl_headers:
+                raw_cl = cl_headers[0].strip()
+                if not re.fullmatch(r"[0-9]+", raw_cl):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "Invalid Content-Length header."},
+                    )
+                    return None
+                length = int(raw_cl)
+            if not allow_body and length > 0:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Request body is not allowed for this HTTP method."},
+                )
+                return None
+            if allow_body and length > 262_144:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": "Request body too large."},
+                )
+                return None
+            return length
+
+        def _read_json_body(self, length: int) -> dict[str, Any]:
             if length <= 0:
                 return {}
             if length > 262_144:
@@ -1004,24 +1237,29 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 return False
             expected_origin = f"https://{cfg.hub_domain()}"
             origin = (self.headers.get("Origin") or "").strip()
-            if origin and origin != expected_origin:
+            if not origin or origin != expected_origin:
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
-                    {"error": "Origin mismatch on state-changing request."},
+                    {"error": "Origin header missing or mismatch on state-changing request."},
                 )
                 return False
             return True
 
         def _authenticate(self) -> dict[str, Any] | None:
             expected_secret = cfg.internal_secret()
-            if expected_secret:
-                provided = (self.headers.get("X-Hub-Internal-Secret") or "").strip()
-                if not hmac.compare_digest(provided, expected_secret):
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"error": "Direct access bypassing Caddy forward-auth is forbidden."},
-                    )
-                    return None
+            if not expected_secret:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "Hub console internal shared secret is not configured."},
+                )
+                return None
+            provided = (self.headers.get("X-Hub-Internal-Secret") or "").strip()
+            if not hmac.compare_digest(provided, expected_secret):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Direct access bypassing Caddy forward-auth is forbidden."},
+                )
+                return None
             username = (self.headers.get("X-Authentik-Username") or "").strip()
             if not username:
                 self._send_json(
@@ -1034,6 +1272,12 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
             groups = parse_groups_header(self.headers.get("X-Authentik-Groups") or "")
             role = role_from_groups(groups)
             hub_admin = is_hub_admin(groups)
+            if not hub_admin and role == "none":
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Assigned OSCAR or Hub Administrator role group is required."},
+                )
+                return None
             return {
                 "username": username,
                 "name": name,
@@ -1054,6 +1298,9 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
             return True
 
         def do_GET(self) -> None:
+            if self._validate_request_framing(allow_body=False) is None:
+                return
+
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
@@ -1079,6 +1326,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
             if path == "/api/hub/overview":
                 domain = cfg.hub_domain()
                 host_status = cfg.host_status()
+                is_admin = bool(user["isAdmin"])
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -1088,12 +1336,12 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                             "portalUrl": f"https://{domain}/",
                             "authUrl": f"https://auth.{domain}/if/user/",
                             "authentikAdminUrl": (
-                                f"https://auth.{domain}/if/admin/" if user["isAdmin"] else ""
+                                f"https://auth.{domain}/if/admin/" if is_admin else ""
                             ),
                             "vpnUrl": f"https://vpn.{domain}",
                         },
-                        "sites": cfg.registered_sites(),
-                        "versions": cfg.versions(),
+                        "sites": cfg.registered_sites(include_internal_network=is_admin),
+                        "versions": cfg.versions() if is_admin else {},
                         "agent": {
                             "active": bool(host_status.get("agentActive", False)),
                             "updatedAt": host_status.get("updatedAt", ""),
@@ -1129,6 +1377,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                             "authentikAdminUrl": f"https://auth.{domain}/if/admin/",
                             "hasTunnelSecret": bool(cfg.tunnel_shared_secret()),
                             "hasOidcSecret": bool(cfg.oidc_client_secret()),
+                            "perSiteTunnelSecretCount": len(cfg.site_tunnel_secrets()),
                         },
                     },
                 )
@@ -1141,7 +1390,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                     users = cfg.list_users(user["username"])
                     self._send_json(HTTPStatus.OK, {"users": users})
                 except Exception as exc:
-                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                    self._send_upstream_error(exc)
                 return
 
             if path == "/api/hub/admin/updates":
@@ -1152,7 +1401,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                     data = cfg.check_updates(force_refresh=force)
                     self._send_json(HTTPStatus.OK, data)
                 except Exception as exc:
-                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                    self._send_upstream_error(exc)
                 return
 
             m_job = re.fullmatch(r"/api/hub/admin/jobs/([0-9A-Za-z_-]+)", path)
@@ -1163,7 +1412,11 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 if not JOB_ID_RE.match(job_id):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid job ID."})
                     return
-                data = read_json_safe(cfg.jobs_dir / f"{job_id}.result.json")
+                rpath = cfg.jobs_dir / f"{job_id}.result.json"
+                if rpath.is_symlink():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Job not found."})
+                    return
+                data = read_json_safe(rpath)
                 if not isinstance(data, dict):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Job not found."})
                     return
@@ -1178,29 +1431,67 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 if not BACKUP_FILE_RE.match(fname):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid backup filename."})
                     return
-                target = (cfg.backups_dir / fname).resolve()
-                root = cfg.backups_dir.resolve()
-                if target.parent != root or target.is_symlink() or not target.is_file():
+                if not fname.endswith(".tar.gz.enc"):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {
+                            "error": (
+                                "Unencrypted backup archives cannot be downloaded via the web console; "
+                                "create an encrypted (.tar.gz.enc) backup or retrieve via host SSH."
+                            )
+                        },
+                    )
+                    return
+                raw_target = cfg.backups_dir / fname
+                if raw_target.is_symlink():
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Backup archive not found."})
                     return
-                size = target.stat().st_size
-                self.send_response(HTTPStatus.OK)
-                self._send_security_headers(is_api=True)
-                self.send_header("Content-Type", "application/gzip")
-                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-                self.send_header("Content-Length", str(size))
-                self.end_headers()
-                with target.open("rb") as fh:
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
+                root = cfg.backups_dir.resolve()
+                target = raw_target.resolve()
+                if target.parent != root:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Backup archive not found."})
+                    return
+                try:
+                    fd = os.open(str(raw_target), os.O_RDONLY | os.O_NOFOLLOW)
+                except OSError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Backup archive not found."})
+                    return
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        os.close(fd)
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Backup archive not found."})
+                        return
+                    size = st.st_size
+                    self.close_connection = True
+                    self.send_response(HTTPStatus.OK)
+                    self._send_security_headers(is_api=True)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    with os.fdopen(fd, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})
 
         def do_POST(self) -> None:
+            content_length = self._validate_request_framing(allow_body=True)
+            if content_length is None:
+                return
+
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
@@ -1214,7 +1505,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 return
 
             try:
-                body = self._read_json_body()
+                body = self._read_json_body(content_length)
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -1224,8 +1515,8 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                     self._send_json(
                         HTTPStatus.OK,
                         {
-                            "tunnelSharedSecret": cfg.tunnel_shared_secret(),
                             "oidcClientSecret": cfg.oidc_client_secret(),
+                            "siteTunnelSecrets": cfg.site_tunnel_secrets(),
                         },
                     )
                     return
@@ -1268,13 +1559,14 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/hub/admin/sites":
                     slug = str(body.get("slug") or "").strip().lower()
-                    display_name = str(body.get("displayName") or "").strip() or f"OSCAR Site ({slug})"
+                    validate_site_slug(slug)
+                    display_name = validate_display_name(
+                        str(body.get("displayName") or ""), f"OSCAR Site ({slug})", max_len=80
+                    )
                     expire_in = str(body.get("expireIn") or "24h").strip()
                     with_trusted = bool(body.get("withTrustedHeaders", True))
-                    if not SLUG_RE.match(slug):
-                        raise ValueError("Invalid site slug (use lowercase letters, digits, and hyphens).")
-                    if '"' in display_name or "\n" in display_name or len(display_name) > 80:
-                        raise ValueError("Display name must be <= 80 chars without quotes or newlines.")
+                    if '"' in display_name:
+                        raise ValueError("Display name cannot contain quotes.")
                     if not EXPIRATION_RE.match(expire_in):
                         raise ValueError("Invalid key expiration (examples: 12h, 24h, 7d).")
                     job = cfg.enqueue_job(
@@ -1294,8 +1586,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 if m_rot:
                     slug = m_rot.group(1)
                     expire_in = str(body.get("expireIn") or "24h").strip()
-                    if not SLUG_RE.match(slug):
-                        raise ValueError("Invalid site slug.")
+                    validate_site_slug(slug)
                     if not EXPIRATION_RE.match(expire_in):
                         raise ValueError("Invalid key expiration.")
                     sites = {s["slug"]: s for s in cfg.registered_sites()}
@@ -1319,7 +1610,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 m_maint = re.fullmatch(r"/api/hub/admin/sites/([a-z0-9-]+)/maintenance", path)
                 if m_maint:
                     slug = m_maint.group(1)
-                    if not SLUG_RE.match(slug):
+                    if not SLUG_RE.match(slug) or is_reserved_slug(slug):
                         raise ValueError("Invalid site slug.")
                     sites = {s["slug"]: s for s in cfg.registered_sites()}
                     if slug not in sites:
@@ -1362,7 +1653,11 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                         raise ValueError("Invalid backup filename.")
                     if confirm != fname:
                         raise ValueError("Confirmation filename does not match selected backup.")
-                    if not (cfg.backups_dir / fname).is_file():
+                    raw_target = cfg.backups_dir / fname
+                    known_backups = {b["filename"] for b in cfg.list_backups()}
+                    if raw_target.is_symlink() or (
+                        not raw_target.is_file() and fname not in known_backups
+                    ):
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Backup archive not found."})
                         return
                     job = cfg.enqueue_job("restore", {"filename": fname}, user["username"])
@@ -1391,11 +1686,12 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                     if not JOB_ID_RE.match(job_id):
                         raise ValueError("Invalid job ID.")
                     rpath = cfg.jobs_dir / f"{job_id}.result.json"
-                    data = read_json_safe(rpath)
-                    if isinstance(data, dict) and isinstance(data.get("result"), dict):
-                        data["result"].pop("enrollmentKey", None)
-                        data["result"]["enrollmentKeyCleared"] = True
-                        atomic_write_json(rpath, data)
+                    if not rpath.is_symlink():
+                        data = read_json_safe(rpath)
+                        if isinstance(data, dict) and isinstance(data.get("result"), dict):
+                            data["result"].pop("enrollmentKey", None)
+                            data["result"]["enrollmentKeyCleared"] = True
+                            atomic_write_json(rpath, data)
                     self._send_json(HTTPStatus.OK, {"cleared": True})
                     return
 
@@ -1403,9 +1699,12 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
-                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                self._send_upstream_error(exc)
 
         def do_DELETE(self) -> None:
+            if self._validate_request_framing(allow_body=False) is None:
+                return
+
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
@@ -1428,8 +1727,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 m_site = re.fullmatch(r"/api/hub/admin/sites/([a-z0-9-]+)", path)
                 if m_site:
                     slug = m_site.group(1)
-                    if not SLUG_RE.match(slug):
-                        raise ValueError("Invalid site slug.")
+                    validate_site_slug(slug)
                     job = cfg.enqueue_job("remove-site", {"slug": slug}, user["username"])
                     self._send_json(HTTPStatus.ACCEPTED, job)
                     return
@@ -1438,14 +1736,14 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
-                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                self._send_upstream_error(exc)
 
     return HubConsoleHandler
 
 
 def main() -> int:
     cfg = HubConfig()
-    server = ThreadingHTTPServer((cfg.bind, cfg.port), make_handler(cfg))
+    server = BoundedThreadingHTTPServer((cfg.bind, cfg.port), make_handler(cfg))
     sys.stderr.write(
         f"[hub-console] Listening on http://{cfg.bind}:{cfg.port} for {cfg.hub_domain()}\n"
     )

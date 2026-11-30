@@ -5,24 +5,32 @@
 __SITE_SLUG__.__HUB_DOMAIN__ {
 	import oscar_security_headers
 
-	@hub_cors_origin header_regexp hub_origin Origin ^https://[a-z0-9-]+\.__HUB_DOMAIN_ESCAPED__$
+	# Non-credentialed CORS for Bearer-authenticated Multi-Node Federation only.
+	# Explicitly excludes Practice Sandboxes (*-sandbox) and Hub control-plane subdomains.
+	@federation_cors_origin {
+		header_regexp fed_origin Origin ^https://[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\.__HUB_DOMAIN_ESCAPED__$
+		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|[a-z0-9-]+-sandbox)\.__HUB_DOMAIN_ESCAPED__$
+	}
 	@hub_cors_preflight {
 		method OPTIONS
-		header_regexp hub_origin Origin ^https://[a-z0-9-]+\.__HUB_DOMAIN_ESCAPED__$
+		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
+		header_regexp fed_origin Origin ^https://[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\.__HUB_DOMAIN_ESCAPED__$
+		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|[a-z0-9-]+-sandbox)\.__HUB_DOMAIN_ESCAPED__$
 	}
 	@federation_bearer {
 		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
-		header_regexp fed_auth Authorization ^Bearer\s+oscar_fed_
+		header_regexp fed_auth Authorization ^Bearer[[:space:]]+oscar_fed_[A-Za-z0-9_-]{16,256}$
 	}
 __MAINTENANCE_MATCHERS_BLOCK__
 
 	route {
 		import oscar_strip_spoofed_identity
+		import oscar_reject_unsafe_paths
 
-		# Allow cross-site browser CORS preflight within *.__HUB_DOMAIN__ for Multi-Node Federation
+		# Scoped non-credentialed CORS preflight for Bearer Multi-Node Federation APIs only.
 		handle @hub_cors_preflight {
 			header Access-Control-Allow-Origin "{http.request.header.Origin}"
-			header Access-Control-Allow-Credentials "true"
+			header -Access-Control-Allow-Credentials
 			header Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"
 			header Access-Control-Allow-Headers "Authorization, Content-Type, Accept, Origin, If-None-Match, X-OSCAR-HLS-Viewer, X-Requested-With"
 			header Access-Control-Expose-Headers "ETag, Content-Disposition"
@@ -32,20 +40,28 @@ __MAINTENANCE_MATCHERS_BLOCK__
 		}
 
 		# Machine-to-machine Multi-Node Federation (oscar_fed_* Bearer tokens).
-		# Explicitly strips Trusted Tunnel SSO headers so only OSCAR's constant-time
+		# Explicitly strips Trusted Tunnel SSO headers & Cookies so only OSCAR's constant-time
 		# FederationTokenRecord verifier can authorize these API requests.
+		# Bearer requests never require cookies, so Access-Control-Allow-Credentials is omitted.
 		handle @federation_bearer {
 __MAINTENANCE_FEDERATION_GUARD__
-			header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
-			header @hub_cors_origin Access-Control-Allow-Credentials "true"
-			header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
-			header @hub_cors_origin Vary "Origin"
+			header @federation_cors_origin {
+				defer
+				Access-Control-Allow-Origin "{http.request.header.Origin}"
+				-Access-Control-Allow-Credentials
+				Access-Control-Expose-Headers "ETag, Content-Disposition"
+				Vary "Origin"
+			}
 			reverse_proxy https://oscar-__SITE_SLUG__.oscar.internal:443 {
 				flush_interval -1
 				header_up Host {http.request.host}
 				header_up X-Forwarded-Proto https
 				header_up -X-Authentik-*
 				header_up -X-Oscar-Tunnel-Secret
+				header_up -X-Hub-Internal-Secret
+				header_up -Cookie
+				header_down -Access-Control-Allow-Origin
+				header_down -Access-Control-Allow-Credentials
 				transport http {
 					network_proxy url socks5://hub-tailscale:1055
 					tls_insecure_skip_verify
@@ -54,20 +70,20 @@ __MAINTENANCE_FEDERATION_GUARD__
 			}
 		}
 
-		# All human browser & OSCAR Viewer traffic: enforce Authentik Zero-Trust Forward-Auth
+		# All human browser & OSCAR Viewer traffic: enforce Authentik Zero-Trust Forward-Auth.
+		# Cross-subdomain credentialed CORS is strictly stripped so sibling sites/sandboxes
+		# cannot make credentialed cross-origin requests across Hub subdomains.
 		handle {
 			route {
 				import oscar_authentik_forward_auth
 __MAINTENANCE_GUARD_BLOCK__
-				header @hub_cors_origin Access-Control-Allow-Origin "{http.request.header.Origin}"
-				header @hub_cors_origin Access-Control-Allow-Credentials "true"
-				header @hub_cors_origin Access-Control-Expose-Headers "ETag, Content-Disposition"
-				header @hub_cors_origin Vary "Origin"
 				reverse_proxy https://oscar-__SITE_SLUG__.oscar.internal:443 {
 					flush_interval -1
 					header_up Host {http.request.host}
 					header_up X-Forwarded-Proto https
 __TRUSTED_SECRET_HEADER_LINE__
+					header_down -Access-Control-Allow-Origin
+					header_down -Access-Control-Allow-Credentials
 					transport http {
 						network_proxy url socks5://hub-tailscale:1055
 						tls_insecure_skip_verify
@@ -83,6 +99,8 @@ __SITE_SLUG__-sandbox.__HUB_DOMAIN__ {
 	import oscar_security_headers
 __MAINTENANCE_SANDBOX_MATCHERS_BLOCK__
 	route {
+		import oscar_strip_spoofed_identity
+		import oscar_reject_unsafe_paths
 		import oscar_authentik_forward_auth
 __MAINTENANCE_SANDBOX_GUARD_BLOCK__
 		reverse_proxy http://oscar-__SITE_SLUG__.oscar.internal:18444 {
@@ -90,6 +108,8 @@ __MAINTENANCE_SANDBOX_GUARD_BLOCK__
 			header_up Host {http.request.host}
 			header_up X-Forwarded-Proto https
 __TRUSTED_SECRET_HEADER_LINE__
+			header_down -Access-Control-Allow-Origin
+			header_down -Access-Control-Allow-Credentials
 			transport http {
 				network_proxy url socks5://hub-tailscale:1055
 				dial_timeout 10s

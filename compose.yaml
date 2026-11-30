@@ -30,8 +30,10 @@ services:
       interval: 20s
       timeout: 5s
       retries: 5
+    mem_limit: 512m
+    pids_limit: 256
     networks:
-      - hub_internal
+      - headscale_net
     logging:
       driver: json-file
       options:
@@ -89,12 +91,11 @@ services:
           NEEDS_LOGIN=1
         fi
         if [ "$$NEEDS_LOGIN" -eq 1 ] && [ -s /run/secrets/hub_tailscale_auth_key ]; then
-          AUTH_KEY=$$(tr -d '\r\n ' </run/secrets/hub_tailscale_auth_key)
           tailscale --socket=/tmp/tunnel/tailscaled.sock up \
             --login-server="$$HUB_HEADSCALE_URL" \
             --hostname="$$HUB_GATEWAY_HOSTNAME" \
             --accept-dns=false \
-            --auth-key="$$AUTH_KEY"
+            --auth-key="file:/run/secrets/hub_tailscale_auth_key"
         elif [ "$$HAD_STATE" -eq 1 ]; then
           tailscale --socket=/tmp/tunnel/tailscaled.sock up \
             --login-server="$$HUB_HEADSCALE_URL" \
@@ -110,8 +111,10 @@ services:
       interval: 20s
       timeout: 5s
       retries: 5
+    mem_limit: 256m
+    pids_limit: 128
     networks:
-      - hub_internal
+      - tunnel_net
     logging:
       driver: json-file
       options:
@@ -121,6 +124,7 @@ services:
   authentik-postgres:
     image: docker.io/library/postgres:${POSTGRES_VERSION:-16-alpine}
     restart: unless-stopped
+    read_only: true
     cap_drop:
       - ALL
     cap_add:
@@ -137,14 +141,19 @@ services:
       POSTGRES_DB: ${AUTHENTIK_POSTGRES_DB:-authentik}
     volumes:
       - authentik_database:/var/lib/postgresql/data
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=16m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -d $${POSTGRES_DB} -U $${POSTGRES_USER}"]
       start_period: 20s
       interval: 15s
       retries: 5
       timeout: 5s
+    mem_limit: 1g
+    pids_limit: 256
     networks:
-      - hub_internal
+      - authentik_db_net
     logging:
       driver: json-file
       options:
@@ -155,6 +164,8 @@ services:
     image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.8.7}
     command: server
     restart: unless-stopped
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     environment:
@@ -181,8 +192,11 @@ services:
       interval: 20s
       retries: 10
       timeout: 10s
+    pids_limit: 512
     networks:
-      - hub_internal
+      - authentik_db_net
+      - caddy_edge_net
+      - console_net
     logging:
       driver: json-file
       options:
@@ -193,6 +207,8 @@ services:
     image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.8.7}
     command: worker
     restart: unless-stopped
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     environment:
@@ -220,8 +236,9 @@ services:
       interval: 20s
       retries: 10
       timeout: 10s
+    pids_limit: 512
     networks:
-      - hub_internal
+      - authentik_db_net
     logging:
       driver: json-file
       options:
@@ -244,7 +261,7 @@ services:
     environment:
       HUB_DOMAIN: "${HUB_DOMAIN:-hub.local}"
       AUTHENTIK_API_BASE: "http://authentik-server:9000/api/v3"
-      HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:-}"
+      HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:?HUB_CONSOLE_INTERNAL_SECRET required}"
       HUB_ENV_FILE: "/state/meta/hub.env"
       HUB_SITES_DIR: "/state/meta/sites"
       HUB_VERSIONS_FILE: "/state/versions.env"
@@ -265,8 +282,10 @@ services:
       interval: 20s
       timeout: 5s
       retries: 5
+    mem_limit: 256m
+    pids_limit: 128
     networks:
-      - hub_internal
+      - console_net
     logging:
       driver: json-file
       options:
@@ -295,11 +314,11 @@ services:
       - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443"
       - "${CADDY_BIND_ADDRESS:-0.0.0.0}:443:443/udp"
     environment:
-      OSCAR_TUNNEL_SHARED_SECRET: "${OSCAR_TUNNEL_SHARED_SECRET:-}"
-      HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:-}"
+      HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:?HUB_CONSOLE_INTERNAL_SECRET required}"
     volumes:
       - "${HUB_STATE_DIR:-./state}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro"
       - "${HUB_STATE_DIR:-./state}/caddy/sites:/etc/caddy/sites:ro"
+      - "${HUB_STATE_DIR:-./state}/caddy/site-secrets:/etc/caddy/site-secrets:ro"
       - "${HUB_STATE_DIR:-./state}/portal:/srv/portal:ro"
       - caddy_data:/data
       - caddy_config:/config
@@ -309,8 +328,13 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+    mem_limit: 512m
+    pids_limit: 256
     networks:
-      hub_internal:
+      caddy_edge_net:
+      console_net:
+      headscale_net:
+      tunnel_net:
         aliases:
           - "vpn.${HUB_DOMAIN:-vpn.local}"
     logging:
@@ -329,5 +353,16 @@ volumes:
   caddy_config:
 
 networks:
-  hub_internal:
+  # Least-privilege network segmentation (prevents lateral access to hub-tailscale:1055,
+  # authentik-postgres:5432, or headscale:8080 from hub-console or other services).
+  caddy_edge_net:
+    driver: bridge
+  authentik_db_net:
+    driver: bridge
+    internal: true
+  console_net:
+    driver: bridge
+  headscale_net:
+    driver: bridge
+  tunnel_net:
     driver: bridge
