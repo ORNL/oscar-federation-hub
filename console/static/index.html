@@ -322,7 +322,7 @@
           </label>
           <label class="radio-card">
             <input type="radio" name="role" value="admin">
-            <span><strong>Administrator</strong> — Full OSCAR site admin plus access to this Hub Control Center.</span>
+            <span><strong>OSCAR Site Administrator</strong> — Full OSCAR site admin (SensorHub Admin &amp; System Update); cannot manage Hub users or sites.</span>
           </label>
         </fieldset>
 
@@ -385,7 +385,7 @@
         <p class="muted" id="change-role-subtitle"></p>
         <fieldset class="field-fieldset">
           <legend>Select OSCAR role</legend>
-          <label class="radio-card"><input type="radio" name="newRole" value="admin"><span><strong>Administrator</strong> (<code>oscar-admins</code>)</span></label>
+          <label class="radio-card"><input type="radio" name="newRole" value="admin"><span><strong>OSCAR Site Administrator</strong> (<code>oscar-admins</code>)</span></label>
           <label class="radio-card"><input type="radio" name="newRole" value="operator"><span><strong>Operator</strong> (<code>oscar-operators</code>)</span></label>
           <label class="radio-card"><input type="radio" name="newRole" value="viewer"><span><strong>Viewer</strong> (<code>oscar-viewers</code>)</span></label>
         </fieldset>
@@ -553,7 +553,7 @@
             <select id="bulk-default-role" name="defaultRole">
               <option value="operator" selected>Operator (oscar-operators)</option>
               <option value="viewer">Viewer (oscar-viewers)</option>
-              <option value="admin">Administrator (oscar-admins)</option>
+              <option value="admin">OSCAR Site Admin (oscar-admins)</option>
             </select>
           </div>
           <div class="field">
