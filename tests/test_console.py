@@ -931,6 +931,18 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.assertTrue(ng_u["maintenanceMode"])
         self.assertEqual(ng_u["maintenanceAllowUsers"], [])
 
+    def test_admin_status_returns_200_and_per_site_tunnel_secret_summary(self) -> None:
+        # Regression: GET /api/hub/admin/status previously called removed cfg.tunnel_shared_secret()
+        # and crashed with AttributeError -> Caddy HTTP 502.
+        code, body, _ = self._req("GET", "/api/hub/admin/status")
+        self.assertEqual(code, 200)
+        ref = body["ssoReference"]
+        self.assertEqual(ref["verifiedUserHeader"], "X-Authentik-Username")
+        self.assertEqual(ref["verifiedGroupsHeader"], "X-Authentik-Groups")
+        self.assertTrue(ref["hasOidcSecret"])
+        self.assertTrue(ref["hasTunnelSecret"])
+        self.assertGreaterEqual(ref["perSiteTunnelSecretCount"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

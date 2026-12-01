@@ -62,6 +62,25 @@ assert_not_contains "$state_a/compose.env" "OSCAR_TUNNEL_SHARED_SECRET="
     exit 1
 }
 
+# Regression: mirrored console metadata & secret files must preserve exact non-empty contents
+# (safe_atomic_write_console_file must not clobber stdin with a python heredoc).
+for pair in \
+    "hub.env:console/meta/hub.env" \
+    "secrets/authentik-api-token.txt:console/secrets/authentik-api-token.txt" \
+    "secrets/oidc-client-secret.txt:console/secrets/oidc-client-secret.txt" \
+    "secrets/hub-console-internal-secret.txt:console/secrets/hub-console-internal-secret.txt"; do
+    src_rel=${pair%%:*}
+    dst_rel=${pair#*:}
+    [[ -s "$state_a/$dst_rel" ]] || {
+        printf 'FAIL: mirrored console file is missing or empty: %s\n' "$dst_rel" >&2
+        exit 1
+    }
+    cmp -s "$state_a/$src_rel" "$state_a/$dst_rel" || {
+        printf 'FAIL: mirrored console file does not match source: %s vs %s\n' "$src_rel" "$dst_rel" >&2
+        exit 1
+    }
+done
+
 assert_contains "$state_a/headscale/config/config.yaml" "server_url: https://vpn.hub.example.org"
 assert_contains "$state_a/headscale/config/config.yaml" "ipv4: 198.51.100.10"
 assert_contains "$state_a/headscale/config/config.yaml" "override_local_dns: false"
@@ -116,6 +135,21 @@ assert_contains "$state_a/portal/index.html" "https://north-gate.hub.example.org
 # Ensure no raw per-site secret value leaks into 0644 site .caddy files
 raw_site_secret=$(tr -d '\r\n' <"$state_a/secrets/site-tunnel-secrets/north-gate.txt")
 assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "$raw_site_secret"
+# Verify mirrored per-site metadata and tunnel secret are non-empty and byte-identical
+for pair in \
+    "sites/north-gate.env:console/meta/sites/north-gate.env" \
+    "secrets/site-tunnel-secrets/north-gate.txt:console/secrets/site-tunnel-secrets/north-gate.txt"; do
+    src_rel=${pair%%:*}
+    dst_rel=${pair#*:}
+    [[ -s "$state_a/$dst_rel" ]] || {
+        printf 'FAIL: mirrored site file is missing or empty: %s\n' "$dst_rel" >&2
+        exit 1
+    }
+    cmp -s "$state_a/$src_rel" "$state_a/$dst_rel" || {
+        printf 'FAIL: mirrored site file does not match source: %s vs %s\n' "$src_rel" "$dst_rel" >&2
+        exit 1
+    }
+done
 
 # Legacy global fallback is closed (H-16): --use-global-tunnel-secret must be rejected, and
 # pre-existing sites without TUNNEL_SECRET_SCOPE auto-migrate to their own distinct per-site secret.
