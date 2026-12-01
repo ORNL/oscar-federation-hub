@@ -174,7 +174,7 @@ safe_atomic_write_console_file() {
     if [[ $(id -u) -eq 0 ]]; then
         chown -h 0:0 "$console_staging_dir"
     fi
-    python3 - "$console_dir" "$console_staging_dir" "$target_dir" "$filename" "$mode_octal" "$owner_uid" "$owner_gid" <<'PY'
+    python3 -c '
 import os, re, secrets, stat, sys
 
 console_dir, stage_dir, target_dir, filename, mode_str, uid_str, gid_str = sys.argv[1:8]
@@ -239,7 +239,7 @@ finally:
     if target_fd >= 0:
         os.close(target_fd)
     os.close(stage_fd)
-PY
+' "$console_dir" "$console_staging_dir" "$target_dir" "$filename" "$mode_octal" "$owner_uid" "$owner_gid"
 }
 
 validate_tar_archive() {
@@ -878,7 +878,9 @@ render_all_site_caddyfiles() {
         m_mode=$(read_kv "$site_file" MAINTENANCE_MODE)
         m_reason=$(read_kv "$site_file" MAINTENANCE_REASON)
         m_allow=$(read_kv "$site_file" MAINTENANCE_ALLOW_USERS)
-        [[ -n $slug ]] && valid_slug "$slug" || continue
+        if [[ -z $slug ]] || ! valid_slug "$slug"; then
+            continue
+        fi
         render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "${m_mode:-false}" "$m_reason" "$m_allow"
     done
 }

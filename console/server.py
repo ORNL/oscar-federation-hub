@@ -1356,6 +1356,7 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 domain = cfg.hub_domain()
                 env = cfg.hub_env()
                 host_status = cfg.host_status()
+                per_site_tunnel_secrets = cfg.site_tunnel_secrets()
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -1375,9 +1376,9 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                             "oidcClientId": env.get("OIDC_CLIENT_ID", "oscar-federation-hub"),
                             "externalConsoleUrl": f"https://{domain}/",
                             "authentikAdminUrl": f"https://auth.{domain}/if/admin/",
-                            "hasTunnelSecret": bool(cfg.tunnel_shared_secret()),
+                            "hasTunnelSecret": bool(per_site_tunnel_secrets),
                             "hasOidcSecret": bool(cfg.oidc_client_secret()),
-                            "perSiteTunnelSecretCount": len(cfg.site_tunnel_secrets()),
+                            "perSiteTunnelSecretCount": len(per_site_tunnel_secrets),
                         },
                     },
                 )
