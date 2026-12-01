@@ -878,7 +878,9 @@ render_all_site_caddyfiles() {
         m_mode=$(read_kv "$site_file" MAINTENANCE_MODE)
         m_reason=$(read_kv "$site_file" MAINTENANCE_REASON)
         m_allow=$(read_kv "$site_file" MAINTENANCE_ALLOW_USERS)
-        [[ -n $slug ]] && valid_slug "$slug" || continue
+        if [[ -z $slug ]] || ! valid_slug "$slug"; then
+            continue
+        fi
         render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "${m_mode:-false}" "$m_reason" "$m_allow"
     done
 }
