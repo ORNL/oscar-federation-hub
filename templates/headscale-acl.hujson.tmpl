@@ -4,13 +4,16 @@
 // - ONLY tag:oscar-hub-gateway (the Hub's Caddy/Tailscale reverse proxy) may
 //   initiate TCP connections to tag:oscar-site nodes, and ONLY to OSCAR's HTTPS
 //   gateway (:443) and Practice Sandbox proxy (:18444).
-// - Field sites (tag:oscar-site) CANNOT connect to any other field site or to
-//   the Hub control plane, preventing lateral movement if a field server is
-//   physically compromised.
+// - ONLY tag:oscar-hub-gateway may initiate TCP connections to tag:oscar-academy
+//   nodes, and ONLY to the Multi-Tenant OSCAR Academy proxy (:18445).
+// - Field sites (tag:oscar-site) and Academy hosts (tag:oscar-academy) CANNOT
+//   connect to one another or to the Hub control plane, preventing lateral
+//   movement if a field or training server is physically compromised.
 {
   "tagOwners": {
     "tag:oscar-hub-gateway": ["oscar-hub@"],
-    "tag:oscar-site": ["oscar-sites@"]
+    "tag:oscar-site": ["oscar-sites@"],
+    "tag:oscar-academy": ["oscar-academy@"]
   },
   "acls": [
     {
@@ -19,6 +22,13 @@
       "dst": [
         "tag:oscar-site:443",
         "tag:oscar-site:18444"
+      ]
+    },
+    {
+      "action": "accept",
+      "src": ["tag:oscar-hub-gateway"],
+      "dst": [
+        "tag:oscar-academy:18445"
       ]
     }
   ]

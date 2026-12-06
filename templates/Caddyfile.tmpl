@@ -21,6 +21,7 @@
 (oscar_strip_spoofed_identity) {
 	request_header -X-Authentik-*
 	request_header -X-Oscar-Tunnel-Secret
+	request_header -X-Oscar-Academy-*
 	request_header -X-Hub-Internal-Secret
 }
 
@@ -101,5 +102,5 @@ portal.__HUB_DOMAIN__ {
 	redir https://__HUB_DOMAIN__{uri} permanent
 }
 
-# 4. Registered OSCAR Sites & Practice Sandboxes (managed by oscar-hub.sh add-site)
+# 4. Registered OSCAR Sites, Practice Sandboxes & OSCAR Academy (managed by oscar-hub.sh)
 import /etc/caddy/sites/*.caddy

@@ -87,6 +87,24 @@ assert_contains "$state_a/headscale/config/config.yaml" "override_local_dns: fal
 assert_contains "$state_a/headscale/config/acl.hujson" '"tag:oscar-hub-gateway"'
 assert_contains "$state_a/headscale/config/acl.hujson" '"tag:oscar-site:443"'
 assert_contains "$state_a/headscale/config/acl.hujson" '"tag:oscar-site:18444"'
+assert_contains "$state_a/headscale/config/acl.hujson" '"tag:oscar-academy"'
+assert_contains "$state_a/headscale/config/acl.hujson" '"tag:oscar-academy:18445"'
+python3 - "$state_a/headscale/config/acl.hujson" <<'PY'
+import json, sys
+lines = [ln for ln in open(sys.argv[1], encoding="utf-8") if not ln.lstrip().startswith("//")]
+acl = json.loads("\n".join(lines))
+assert acl["tagOwners"]["tag:oscar-academy"] == ["oscar-academy@"], acl["tagOwners"]
+acls = acl["acls"]
+assert any(
+    r.get("action") == "accept"
+    and r.get("src") == ["tag:oscar-hub-gateway"]
+    and r.get("dst") == ["tag:oscar-academy:18445"]
+    for r in acls
+), acls
+for r in acls:
+    for s in r.get("src", []):
+        assert "oscar-academy" not in s, f"Academy must never appear in ACL src: {r}"
+PY
 
 assert_contains "$state_a/rendered/oscar-federation.yaml" "name: oscar-admins"
 assert_contains "$state_a/rendered/oscar-federation.yaml" "name: oscar-operators"
@@ -98,6 +116,7 @@ assert_contains "$state_a/rendered/oscar-federation.yaml" "target: !KeyOf app-os
 assert_contains "$state_a/rendered/oscar-federation.yaml" "user_verification: required"
 assert_contains "$state_a/rendered/oscar-federation.yaml" "webauthn_user_verification: required"
 assert_contains "$state_a/rendered/oscar-federation.yaml" '(?![a-z0-9-]+-sandbox\.)'
+assert_contains "$state_a/rendered/oscar-federation.yaml" 'hub-gateway|academy)'
 assert_contains "$state_a/rendered/oscar-federation.yaml" 'hub\.example\.org/login/oidc/callback$'
 
 assert_contains "$state_a/caddy/Caddyfile" "vpn.hub.example.org"
@@ -105,9 +124,11 @@ assert_contains "$state_a/caddy/Caddyfile" "auth.hub.example.org"
 assert_contains "$state_a/caddy/Caddyfile" "uri /outpost.goauthentik.io/auth/caddy"
 assert_contains "$state_a/caddy/Caddyfile" "handle /outpost.goauthentik.io/auth/*"
 assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Oscar-Tunnel-Secret"
+assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Oscar-Academy-*"
 assert_contains "$state_a/caddy/Caddyfile" "request_header -X-Hub-Internal-Secret"
 assert_contains "$state_a/caddy/Caddyfile" "reverse_proxy http://hub-console:8090"
 assert_not_contains "$state_a/caddy/Caddyfile" "trusted_proxies private_ranges"
+assert_not_contains "$state_a/portal/index.html" "OSCAR Academy (Personal Isolated Sandbox)"
 
 printf '2. Testing add-site (mandatory per-site secrets only), portal XSS safety, invite-user, status, upgrade, and remove-site...\n'
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site north-gate \
@@ -229,7 +250,7 @@ if command -v docker >/dev/null 2>&1; then
 		method OPTIONS
 		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
 		header_regexp fed_origin Origin ^https://[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\.hub\.example\.org$
-		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|[a-z0-9-]+-sandbox)\.hub\.example\.org$
+		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|academy|[a-z0-9-]+-sandbox)\.hub\.example\.org$
 	}
 	@federation_bearer {
 		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
@@ -290,8 +311,8 @@ printf "%s" "$cors_ok" | grep -iq "Access-Control-Allow-Origin: https://hq.hub.e
 if printf "%s" "$cors_ok" | grep -iq "Access-Control-Allow-Credentials"; then
   echo "FAIL: Access-Control-Allow-Credentials must NOT be set on federation CORS preflight" >&2; exit 1
 fi
-# H-14: Sandbox and control-plane origins MUST NOT match CORS preflight
-for bad_orig in "https://hq-sandbox.hub.example.org" "https://auth.hub.example.org" "https://vpn.hub.example.org" "https://portal.hub.example.org"; do
+# H-14: Sandbox, Academy, and control-plane origins MUST NOT match CORS preflight
+for bad_orig in "https://hq-sandbox.hub.example.org" "https://academy.hub.example.org" "https://auth.hub.example.org" "https://vpn.hub.example.org" "https://portal.hub.example.org"; do
   cors_bad=$(printf "OPTIONS /sensorhub/api/systems HTTP/1.1\r\nHost: north-gate.hub.example.org\r\nOrigin: %s\r\nConnection: close\r\n\r\n" "$bad_orig" | nc 127.0.0.1 18080)
   printf "%s" "$cors_bad" | grep -q "HTTP/1.1 401" || { echo "FAIL: expected 401 for excluded origin $bad_orig" >&2; exit 1; }
 done
@@ -485,7 +506,7 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-site north-
 }
 
 printf '7. Testing input validation & reserved-slug fail-closed behavior (H-17, M-13)...\n'
-for bad_slug in "../bad" "hub-gateway" "oscar-hub-gateway" "auth" "vpn" "portal" "console" "api" "www" "foo-sandbox"; do
+for bad_slug in "../bad" "hub-gateway" "oscar-hub-gateway" "auth" "vpn" "portal" "console" "api" "www" "academy" "foo-sandbox"; do
     if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site "$bad_slug" --dry-run >/dev/null 2>&1; then
         printf 'FAIL: add-site should have rejected slug: %s\n' "$bad_slug" >&2
         exit 1
@@ -531,7 +552,246 @@ if grep -q '@maintenance_page_blocked' "$state_a/caddy/sites/north-gate.caddy"; 
     exit 1
 fi
 
-printf '9. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
+printf '9. Testing Multi-Tenant OSCAR Academy routing, secrets, local-upstream, maintenance & cleanup...\n'
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-status | grep -Fq 'OSCAR Academy Status : disabled'
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-status --json | grep -Fq '"enabled": false'
+
+ac_out=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-academy \
+    --slug academy \
+    --display-name "OSCAR Academy" \
+    --node-name oscar-academy \
+    --dry-run)
+grep -Fq -- "oscar.sh academy enable-tunnel" <<<"$ac_out"
+grep -Fq -- "https://academy.hub.example.org/" <<<"$ac_out"
+
+assert_file_mode "$state_a/academy.json" 600
+assert_file_mode "$state_a/tokens/academy.key" 600
+assert_file_mode "$state_a/secrets/academy-secrets/academy.txt" 600
+assert_file_mode "$state_a/caddy/site-secrets/academy.caddy" 600
+assert_file_mode "$state_a/caddy/sites/academy.caddy" 644
+
+raw_academy_secret=$(tr -d '\r\n' <"$state_a/secrets/academy-secrets/academy.txt")
+if [[ ! $raw_academy_secret =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'FAIL: per-academy secret must be 32-byte (64-char) hex, got len=%s\n' "${#raw_academy_secret}" >&2
+    exit 1
+fi
+# Raw academy secret must NEVER leak into CLI output or 0644 Caddyfile
+if grep -Fq -- "$raw_academy_secret" <<<"$ac_out"; then
+    printf 'FAIL: add-academy output leaked raw shared secret\n' >&2
+    exit 1
+fi
+assert_not_contains "$state_a/caddy/sites/academy.caddy" "$raw_academy_secret"
+assert_contains "$state_a/caddy/site-secrets/academy.caddy" 'header_up X-Oscar-Academy-Secret "'
+
+# Verify mirrored console metadata and academy secret match source
+for pair in \
+    "academy.json:console/meta/academy.json" \
+    "secrets/academy-secrets/academy.txt:console/secrets/academy-secrets/academy.txt"; do
+    src_rel=${pair%%:*}
+    dst_rel=${pair#*:}
+    [[ -s "$state_a/$dst_rel" ]] || {
+        printf 'FAIL: mirrored academy file is missing or empty: %s\n' "$dst_rel" >&2
+        exit 1
+    }
+    cmp -s "$state_a/$src_rel" "$state_a/$dst_rel" || {
+        printf 'FAIL: mirrored academy file does not match source: %s vs %s\n' "$src_rel" "$dst_rel" >&2
+        exit 1
+    }
+done
+
+# Verify Academy Caddyfile directives & invariants
+assert_contains "$state_a/caddy/sites/academy.caddy" "academy.hub.example.org"
+assert_contains "$state_a/caddy/sites/academy.caddy" "import oscar_security_headers"
+assert_contains "$state_a/caddy/sites/academy.caddy" "import oscar_strip_spoofed_identity"
+assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Academy-Secret"
+assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Academy-User"
+assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Academy-Groups"
+assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Tunnel-Secret"
+assert_contains "$state_a/caddy/sites/academy.caddy" "import oscar_reject_unsafe_paths"
+assert_contains "$state_a/caddy/sites/academy.caddy" "import oscar_authentik_forward_auth"
+assert_contains "$state_a/caddy/sites/academy.caddy" "flush_interval -1"
+assert_contains "$state_a/caddy/sites/academy.caddy" "reverse_proxy http://oscar-academy.oscar.internal:18445"
+assert_contains "$state_a/caddy/sites/academy.caddy" "network_proxy url socks5://hub-tailscale:1055"
+assert_contains "$state_a/caddy/sites/academy.caddy" "import /etc/caddy/site-secrets/academy.caddy"
+assert_not_contains "$state_a/caddy/sites/academy.caddy" "@federation_bearer"
+
+# Portal HTML surfaces the Academy launch card when configured
+assert_contains "$state_a/portal/index.html" "OSCAR Academy (Personal Isolated Sandbox)"
+assert_contains "$state_a/portal/index.html" "https://academy.hub.example.org/"
+
+# --quiet suppresses all output & secret hints
+quiet_ac_out=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-academy --no-mint-key --quiet --dry-run)
+if [[ -n $quiet_ac_out ]]; then
+    printf 'FAIL: add-academy --quiet must produce empty output, got: %s\n' "$quiet_ac_out" >&2
+    exit 1
+fi
+
+ac_status=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-status)
+grep -Fq -- "OSCAR Academy Status : enabled" <<<"$ac_status"
+grep -Fq -- "https://academy.hub.example.org/" <<<"$ac_status"
+grep -Fq -- "Upstream Mode        : tunnel" <<<"$ac_status"
+grep -Fq -- "oscar-academy.oscar.internal:18445" <<<"$ac_status"
+
+# Maintenance mode on Academy
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance on academy \
+    --reason "Refreshing Academy labs" --allow-users "tyroneharris" --dry-run >/dev/null
+assert_contains "$state_a/caddy/sites/academy.caddy" "@maintenance_page_blocked"
+assert_contains "$state_a/caddy/sites/academy.caddy" "Refreshing Academy labs"
+assert_contains "$state_a/caddy/sites/academy.caddy" "X-Oscar-Maintenance-Bypass"
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance status academy | grep -Fq "MAINTENANCE ON"
+
+# Validate rendered Caddyfile (including Academy + maintenance mode) with pinned Caddy image
+if command -v docker >/dev/null 2>&1; then
+    caddy_tag=$(awk -F= '$1 == "CADDY_VERSION" { print $2 }' "$repo_root/versions.env")
+    if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
+        docker run --rm \
+            -e HUB_CONSOLE_INTERNAL_SECRET=test-console-secret-placeholder \
+            -v "$state_a/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$state_a/caddy/sites:/etc/caddy/sites:ro" \
+            -v "$state_a/caddy/site-secrets:/etc/caddy/site-secrets:ro" \
+            "docker.io/library/caddy:${caddy_tag}" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+    fi
+fi
+
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance off academy --dry-run >/dev/null
+assert_not_contains "$state_a/caddy/sites/academy.caddy" "@maintenance_page_blocked"
+
+# Local-upstream mode validation & Caddyfile rendering
+for bad_up in \
+    "headscale:8080" \
+    "authentik-server:9000" \
+    "hub-console:8090" \
+    "127.0.0.1:2019" \
+    "localhost:2019" \
+    "169.254.169.254:80" \
+    "http://198.51.100.25:18445" \
+    "198.51.100.25:99999" \
+    "bad host:18445"; do
+    if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-academy --local-upstream "$bad_up" --dry-run >/dev/null 2>&1; then
+        printf 'FAIL: add-academy must reject unsafe --local-upstream: %s\n' "$bad_up" >&2
+        exit 1
+    fi
+done
+
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-academy \
+    --local-upstream 198.51.100.25:18445 \
+    --dry-run >/dev/null
+assert_contains "$state_a/caddy/sites/academy.caddy" "reverse_proxy http://198.51.100.25:18445"
+assert_not_contains "$state_a/caddy/sites/academy.caddy" "socks5://hub-tailscale:1055"
+ac_local_st=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-status)
+grep -Fq -- "Upstream Mode        : local-upstream" <<<"$ac_local_st"
+grep -Fq -- "http://198.51.100.25:18445" <<<"$ac_local_st"
+
+if command -v docker >/dev/null 2>&1; then
+    caddy_tag=$(awk -F= '$1 == "CADDY_VERSION" { print $2 }' "$repo_root/versions.env")
+    if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
+        docker run --rm \
+            -e HUB_CONSOLE_INTERNAL_SECRET=test-console-secret-placeholder \
+            -v "$state_a/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$state_a/caddy/sites:/etc/caddy/sites:ro" \
+            -v "$state_a/caddy/site-secrets:/etc/caddy/site-secrets:ro" \
+            "docker.io/library/caddy:${caddy_tag}" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+
+        # Live Caddy verification: Academy route strips client-spoofed identity/secret headers
+        # and injects the Hub's per-academy secret & verified user/groups cleanly.
+        live_ac_cfg="$tmp_root/live-academy-test.Caddyfile"
+        cat >"$live_ac_cfg" <<'EOF'
+{
+	auto_https off
+	admin off
+}
+(oscar_strip_spoofed_identity) {
+	request_header -X-Authentik-*
+	request_header -X-Oscar-Tunnel-Secret
+	request_header -X-Oscar-Academy-*
+	request_header -X-Hub-Internal-Secret
+}
+:18082 {
+	respond "user={http.request.header.X-Oscar-Academy-User}|groups={http.request.header.X-Oscar-Academy-Groups}|secret={http.request.header.X-Oscar-Academy-Secret}|tunnel={http.request.header.X-Oscar-Tunnel-Secret}" 200
+}
+:18081 {
+	route {
+		import oscar_strip_spoofed_identity
+		request_header -X-Oscar-Academy-Secret
+		request_header -X-Oscar-Academy-User
+		request_header -X-Oscar-Academy-Groups
+		request_header -X-Oscar-Tunnel-Secret
+		# Simulate Authentik forward_auth copying verified headers
+		request_header X-Authentik-Username "j.rivera"
+		request_header X-Authentik-Groups "oscar-operators"
+		reverse_proxy http://127.0.0.1:18082 {
+			flush_interval -1
+			header_up -X-Oscar-Tunnel-Secret
+			header_up -X-Hub-Internal-Secret
+			header_up X-Oscar-Academy-User {http.request.header.X-Authentik-Username}
+			header_up X-Oscar-Academy-Groups {http.request.header.X-Authentik-Groups}
+			header_up X-Oscar-Academy-Secret "hub-verified-secret-hex"
+		}
+	}
+}
+EOF
+        # shellcheck disable=SC2016
+        docker run --rm \
+            -v "$live_ac_cfg:/etc/caddy/Caddyfile:ro" \
+            "docker.io/library/caddy:${caddy_tag}" \
+            sh -ec '
+caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/tmp/c.log 2>&1 &
+pid=$!
+trap "kill $pid 2>/dev/null || true" EXIT
+sleep 1
+body=$(wget -qO- \
+  --header="X-Oscar-Academy-Secret: spoofed-secret" \
+  --header="X-Oscar-Academy-User: akadmin" \
+  --header="X-Oscar-Academy-Groups: authentik Admins" \
+  --header="X-Oscar-Tunnel-Secret: spoofed-tunnel" \
+  "http://127.0.0.1:18081/")
+expected="user=j.rivera|groups=oscar-operators|secret=hub-verified-secret-hex|tunnel="
+[ "$body" = "$expected" ] || { echo "FAIL: Academy header spoofing check got: $body" >&2; exit 1; }
+'
+    fi
+fi
+
+# Verify Headscale Academy deletion filter NEVER touches gateway or operational sites
+ac_filter_out=$(python3 - "$repo_root/oscar-hub.sh" <<'PY'
+import json, subprocess, sys
+nodes = [
+    {"id": 1, "name": "oscar-hub-gateway", "forced_tags": ["tag:oscar-hub-gateway"], "user": {"name": "oscar-hub"}},
+    {"id": 2, "name": "oscar-academy", "forced_tags": ["tag:oscar-site"], "user": {"name": "oscar-sites"}},
+    {"id": 3, "name": "oscar-academy", "forced_tags": ["tag:oscar-hub-gateway"], "user": {"name": "oscar-hub"}},
+    {"id": 4, "name": "oscar-academy", "forced_tags": ["tag:oscar-academy"], "user": {"name": "oscar-academy"}},
+]
+cmd = (
+    'source <(sed -n "/^select_deletable_academy_headscale_nodes()/,/^}/p" "$1"); '
+    'printf "GW=%s\\n" "$(select_deletable_academy_headscale_nodes "$2" "oscar-hub-gateway")"; '
+    'printf "AC=%s\\n" "$(select_deletable_academy_headscale_nodes "$2" "oscar-academy")"'
+)
+res = subprocess.run(["bash", "-c", cmd, "_", sys.argv[1], json.dumps(nodes)], capture_output=True, text=True, check=True)
+print(res.stdout.strip())
+PY
+)
+[[ $ac_filter_out == $'GW=\nAC=4' ]] || {
+    printf 'FAIL: Academy Headscale node filter output unexpected: %s\n' "$ac_filter_out" >&2
+    exit 1
+}
+
+# Remove Academy and verify complete cleanup
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-academy --dry-run >/dev/null
+[[ ! -e "$state_a/academy.json" \
+    && ! -e "$state_a/console/meta/academy.json" \
+    && ! -e "$state_a/caddy/sites/academy.caddy" \
+    && ! -e "$state_a/caddy/site-secrets/academy.caddy" \
+    && ! -e "$state_a/secrets/academy-secrets/academy.txt" \
+    && ! -e "$state_a/console/secrets/academy-secrets/academy.txt" \
+    && ! -e "$state_a/tokens/academy.key" ]] || {
+    printf 'FAIL: remove-academy left residual metadata, caddy, secret, or key files\n' >&2
+    exit 1
+}
+assert_not_contains "$state_a/portal/index.html" "OSCAR Academy (Personal Isolated Sandbox)"
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-status | grep -Fq 'OSCAR Academy Status : disabled'
+
+printf '10. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
 python3 -m unittest discover -s "$repo_root/tests" -p 'test_*.py' -v
 
 printf 'PASS: All oscar-federation-hub contract and security tests succeeded.\n'

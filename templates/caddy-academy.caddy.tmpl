@@ -1,0 +1,31 @@
+# Managed by oscar-hub.sh — Multi-Tenant OSCAR Academy "__ACADEMY_SLUG__" (__ACADEMY_DISPLAY_NAME__)
+# Academy Portal: https://__ACADEMY_SLUG__.__HUB_DOMAIN__
+# Upstream Mode:  __ACADEMY_UPSTREAM_MODE__
+
+__ACADEMY_SLUG__.__HUB_DOMAIN__ {
+	import oscar_security_headers
+__MAINTENANCE_MATCHERS_BLOCK__
+	route {
+		import oscar_strip_spoofed_identity
+		request_header -X-Oscar-Academy-Secret
+		request_header -X-Oscar-Academy-User
+		request_header -X-Oscar-Academy-Groups
+		request_header -X-Oscar-Tunnel-Secret
+		import oscar_reject_unsafe_paths
+		import oscar_authentik_forward_auth
+__MAINTENANCE_GUARD_BLOCK__
+		reverse_proxy __ACADEMY_UPSTREAM_URL__ {
+			flush_interval -1
+			header_up Host {http.request.host}
+			header_up X-Forwarded-Proto https
+			header_up -X-Oscar-Tunnel-Secret
+			header_up -X-Hub-Internal-Secret
+			header_up X-Oscar-Academy-User {http.request.header.X-Authentik-Username}
+			header_up X-Oscar-Academy-Groups {http.request.header.X-Authentik-Groups}
+__ACADEMY_SECRET_HEADER_LINE__
+			header_down -Access-Control-Allow-Origin
+			header_down -Access-Control-Allow-Credentials
+__ACADEMY_TRANSPORT_BLOCK__
+		}
+	}
+}

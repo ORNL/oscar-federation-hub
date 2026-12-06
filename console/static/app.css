@@ -394,6 +394,74 @@ summary:focus-visible {
   gap: 1rem;
 }
 
+.academy-region {
+  container-type: inline-size;
+}
+
+.academy-region[hidden] {
+  display: none;
+}
+
+.academy-card {
+  border-inline-start: 4px solid var(--sandbox);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.academy-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.85rem;
+}
+
+.academy-card-head h3 {
+  margin: 0;
+  font-size: 1.12rem;
+}
+
+.academy-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.academy-card-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.academy-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding-block-start: 0.2rem;
+}
+
+@container (width >= 640px) {
+  .academy-card {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    column-gap: 1.25rem;
+  }
+
+  .academy-card-head,
+  .academy-card-content {
+    grid-column: 1;
+  }
+
+  .academy-card-actions {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    justify-content: flex-end;
+    padding-block-start: 0;
+  }
+}
+
 .site-card {
   background: var(--surface);
   border: 1px solid var(--border);

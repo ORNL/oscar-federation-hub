@@ -23,6 +23,7 @@
     h2 { font-size: 1.15rem; margin: 0 0 14px; color: #f1f5f9; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; margin-bottom: 32px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+    .card.academy-card { border-left: 4px solid #d97706; margin-bottom: 24px; }
     .card h3 { margin: 0; font-size: 1.08rem; color: #f8fafc; }
     .slug { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; color: #94a3b8; }
     .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 6px; }
@@ -49,6 +50,7 @@
   </header>
   <main>
     <div class="wrap">
+__ACADEMY_CARD_HTML__
       <h2>Connected OSCAR Sites</h2>
 __SITE_CARDS_HTML__
       <div class="meta-card">

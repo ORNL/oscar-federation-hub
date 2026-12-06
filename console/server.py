@@ -55,6 +55,7 @@ RESERVED_SLUGS = frozenset(
         "authentik",
         "caddy",
         "sandbox",
+        "academy",
         "status",
         "healthz",
         "metrics",
@@ -186,6 +187,9 @@ class HubConfig:
         self.port = int(os.environ.get("HUB_CONSOLE_PORT", "8090"))
         self.static_dir = Path(os.environ.get("HUB_STATIC_DIR", "/app/static"))
         self.hub_env_file = Path(os.environ.get("HUB_ENV_FILE", "/state/hub.env"))
+        self.academy_file = Path(
+            os.environ.get("HUB_ACADEMY_FILE", str(self.hub_env_file.parent / "academy.json"))
+        )
         self.versions_file = Path(os.environ.get("HUB_VERSIONS_FILE", "/state/versions.env"))
         self.sites_dir = Path(os.environ.get("HUB_SITES_DIR", "/state/sites"))
         self.backups_dir = Path(os.environ.get("HUB_BACKUPS_DIR", "/state/backups"))
@@ -261,6 +265,99 @@ class HubConfig:
 
     def oidc_client_secret(self) -> str:
         return read_text_safe(self.secrets_dir / "oidc-client-secret.txt")
+
+    def academy_status(self, *, include_internal_network: bool = True) -> dict[str, Any] | None:
+        """Read configured Multi-Tenant OSCAR Academy metadata mirrored read-only by oscar-hub.sh."""
+        if not self.academy_file.is_file() or self.academy_file.is_symlink():
+            return None
+        data = read_json_safe(self.academy_file, default=None)
+        if not isinstance(data, dict) or not data.get("enabled"):
+            return None
+        slug = str(data.get("slug") or "academy").strip().lower()
+        if not SLUG_RE.match(slug) or (slug != "academy" and is_reserved_slug(slug)):
+            return None
+
+        domain = self.hub_domain()
+        display = str(data.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy"
+        mode = str(data.get("mode") or "tunnel").strip().lower()
+        if mode not in ("tunnel", "local-upstream"):
+            mode = "tunnel"
+        node_name = str(data.get("nodeName") or "oscar-academy").strip().lower() if mode == "tunnel" else ""
+        local_upstream = str(data.get("localUpstream") or "").strip() if mode == "local-upstream" else ""
+        maint_mode = bool(data.get("maintenanceMode", False))
+        maint_reason = str(data.get("maintenanceReason") or "").strip()
+        raw_allow = data.get("maintenanceAllowUsers") or []
+        if isinstance(raw_allow, str):
+            maint_allow = [u.strip() for u in raw_allow.split(",") if u.strip()]
+        elif isinstance(raw_allow, list):
+            maint_allow = [str(u).strip() for u in raw_allow if str(u).strip()]
+        else:
+            maint_allow = []
+        maint_updated = str(data.get("maintenanceUpdatedAt") or "").strip()
+
+        online = True
+        wireguard_ip = ""
+        last_seen = ""
+        if mode == "tunnel":
+            online = False
+            wg_nodes = self.host_status().get("wireguardNodes", [])
+            if isinstance(wg_nodes, list):
+                for node in wg_nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    names = {
+                        str(node.get("name") or "").strip().lower(),
+                        str(node.get("givenName") or "").strip().lower(),
+                    }
+                    if node_name and node_name in names:
+                        online = bool(node.get("online", False))
+                        wireguard_ip = str(node.get("ipv4") or "")
+                        last_seen = str(node.get("lastSeen") or "")
+                        break
+
+        return {
+            "enabled": True,
+            "slug": slug,
+            "displayName": display,
+            "hostname": f"{slug}.{domain}",
+            "url": f"https://{slug}.{domain}/",
+            "mode": mode,
+            "online": online,
+            "maintenanceMode": maint_mode,
+            "maintenanceReason": maint_reason,
+            "maintenanceAllowUsers": maint_allow if include_internal_network else [],
+            "maintenanceUpdatedAt": maint_updated,
+            "nodeName": node_name if (include_internal_network and mode == "tunnel") else "",
+            "wireguardIp": wireguard_ip if (include_internal_network and mode == "tunnel") else "",
+            "lastSeen": last_seen if (include_internal_network and mode == "tunnel") else "",
+            "localUpstream": local_upstream if (include_internal_network and mode == "local-upstream") else "",
+        }
+
+    def academy_secret(self) -> str:
+        """Read the per-academy shared secret mirrored read-only for Hub Admins."""
+        ac = self.academy_status(include_internal_network=True)
+        if not ac:
+            return ""
+        slug = ac["slug"]
+        sec_path = self.secrets_dir / "academy-secrets" / f"{slug}.txt"
+        if sec_path.is_symlink() or not sec_path.is_file():
+            return ""
+        try:
+            fd = os.open(str(sec_path), os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+                    return ""
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    return fh.read().strip()
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return ""
+        except OSError:
+            return ""
 
     def host_status(self) -> dict[str, Any]:
         data = read_json_safe(self.console_dir / "status.json", default={})
@@ -1327,27 +1424,28 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 domain = cfg.hub_domain()
                 host_status = cfg.host_status()
                 is_admin = bool(user["isAdmin"])
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "me": user,
-                        "hub": {
-                            "domain": domain,
-                            "portalUrl": f"https://{domain}/",
-                            "authUrl": f"https://auth.{domain}/if/user/",
-                            "authentikAdminUrl": (
-                                f"https://auth.{domain}/if/admin/" if is_admin else ""
-                            ),
-                            "vpnUrl": f"https://vpn.{domain}",
-                        },
-                        "sites": cfg.registered_sites(include_internal_network=is_admin),
-                        "versions": cfg.versions() if is_admin else {},
-                        "agent": {
-                            "active": bool(host_status.get("agentActive", False)),
-                            "updatedAt": host_status.get("updatedAt", ""),
-                        },
+                overview_payload: dict[str, Any] = {
+                    "me": user,
+                    "hub": {
+                        "domain": domain,
+                        "portalUrl": f"https://{domain}/",
+                        "authUrl": f"https://auth.{domain}/if/user/",
+                        "authentikAdminUrl": (
+                            f"https://auth.{domain}/if/admin/" if is_admin else ""
+                        ),
+                        "vpnUrl": f"https://vpn.{domain}",
                     },
-                )
+                    "sites": cfg.registered_sites(include_internal_network=is_admin),
+                    "versions": cfg.versions() if is_admin else {},
+                    "agent": {
+                        "active": bool(host_status.get("agentActive", False)),
+                        "updatedAt": host_status.get("updatedAt", ""),
+                    },
+                }
+                academy = cfg.academy_status(include_internal_network=is_admin)
+                if academy is not None:
+                    overview_payload["academy"] = academy
+                self._send_json(HTTPStatus.OK, overview_payload)
                 return
 
             if path == "/api/hub/admin/status":
@@ -1513,13 +1611,14 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
 
             try:
                 if path == "/api/hub/admin/sso-secrets":
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "oidcClientSecret": cfg.oidc_client_secret(),
-                            "siteTunnelSecrets": cfg.site_tunnel_secrets(),
-                        },
-                    )
+                    sec_payload: dict[str, Any] = {
+                        "oidcClientSecret": cfg.oidc_client_secret(),
+                        "siteTunnelSecrets": cfg.site_tunnel_secrets(),
+                    }
+                    ac_secret = cfg.academy_secret()
+                    if ac_secret:
+                        sec_payload["academySecret"] = ac_secret
+                    self._send_json(HTTPStatus.OK, sec_payload)
                     return
 
                 if path == "/api/hub/admin/users/invite":
@@ -1561,6 +1660,11 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/hub/admin/sites":
                     slug = str(body.get("slug") or "").strip().lower()
                     validate_site_slug(slug)
+                    active_ac = cfg.academy_status(include_internal_network=True)
+                    if active_ac and slug == active_ac["slug"]:
+                        raise ValueError(
+                            f"Site slug '{slug}' is currently reserved by OSCAR Academy."
+                        )
                     display_name = validate_display_name(
                         str(body.get("displayName") or ""), f"OSCAR Site ({slug})", max_len=80
                     )
