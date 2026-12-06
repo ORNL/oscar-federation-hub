@@ -67,9 +67,9 @@ entries:
         - !KeyOf scope-oscar-groups
       redirect_uris:
         # Restrict interactive OIDC callbacks strictly to non-sandbox OSCAR site hostnames
-        # (explicitly excludes *-sandbox and Hub control-plane subdomains).
+        # (explicitly excludes *-sandbox, academy, and Hub control-plane subdomains).
         - matching_mode: regex
-          url: '^https://(?!(?:auth|vpn|portal|console|api|www|hub-gateway)\.)(?![a-z0-9-]+-sandbox\.)[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?\.__HUB_DOMAIN_ESCAPED__/login/oidc/callback$'
+          url: '^https://(?!(?:auth|vpn|portal|console|api|www|hub-gateway|academy)\.)(?![a-z0-9-]+-sandbox\.)[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?\.__HUB_DOMAIN_ESCAPED__/login/oidc/callback$'
 
   - model: authentik_core.application
     id: app-oscar-federation

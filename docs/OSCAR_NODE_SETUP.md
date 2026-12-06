@@ -120,6 +120,31 @@ sudo ./oscar-hub.sh invite-user j.rivera \
   --site north-gate
 ```
 
+## 5. Connecting a Multi-Tenant OSCAR Academy Host (`ORNL/oscar#187`)
+
+Unlike operational sites (`tag:oscar-site` on ports `443` and `18444`), a dedicated **OSCAR Academy** host runs only personal isolated training sandboxes (`:18445`) with zero access to operational sites or OIDC redirects:
+
+1. On the Hub server, register Academy (defaults: `--slug academy`, `--node-name oscar-academy`):
+   ```bash
+   sudo ./oscar-hub.sh add-academy --display-name "OSCAR Academy"
+   ```
+   This generates a dedicated 32-byte hex secret (`state/secrets/academy-secrets/academy.txt`, `0600`), mints a single-use Headscale enrollment key scoped strictly to `tag:oscar-academy` (`tag:oscar-hub-gateway -> tag:oscar-academy:18445` only), publishes `https://academy.hub.example.org/`, and displays the **OSCAR Academy (Personal Isolated Sandbox)** launch card in the Hub Control Center.
+2. Copy the single-use enrollment key and shared secret securely to the Academy host and enroll it:
+   ```bash
+   sudo bash oscar.sh academy enable-tunnel \
+     --domain hub.example.org \
+     --node-name oscar-academy \
+     --auth-key-file /root/academy.key \
+     --academy-secret-file /root/academy-secret.txt
+   sudo shred -u /root/academy.key /root/academy-secret.txt
+   ```
+3. Verify connectivity from the Hub:
+   ```bash
+   sudo ./oscar-hub.sh academy-status
+   ```
+
+> **Security Note:** Caddy strips any client-supplied `X-Authentik-*`, `X-Oscar-Academy-Secret`, `X-Oscar-Academy-User`, `X-Oscar-Academy-Groups`, and `X-Oscar-Tunnel-Secret` headers before running Authentik `forward_auth`, and then injects the Hub-verified identity headers alongside the per-academy `X-Oscar-Academy-Secret` over WireGuard (or `--local-upstream <host:port>` for co-located hosts).
+
 ![Authenticated OSCAR Federation Hub Portal showing connected sites and Practice Sandbox shortcuts](images/01-federation-hub-portal.png)
 
 ![Authentik Directory Users console showing centralized user management and instant revocation](images/02-authentik-users-and-passkey-link.png)

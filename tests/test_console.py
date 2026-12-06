@@ -692,6 +692,7 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             self.assertIsNotNone(pattern.match(allowed), f"Should allow OIDC redirect: {allowed}")
         for blocked in (
             "https://north-gate-sandbox.hub.example.org/login/oidc/callback",
+            "https://academy.hub.example.org/login/oidc/callback",
             "https://auth.hub.example.org/login/oidc/callback",
             "https://vpn.hub.example.org/login/oidc/callback",
             "https://portal.hub.example.org/login/oidc/callback",
@@ -717,6 +718,7 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             "console",
             "api",
             "www",
+            "academy",
             "north-sandbox",
             "oscar-hub-extra",
         ):
@@ -942,6 +944,167 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.assertTrue(ref["hasOidcSecret"])
         self.assertTrue(ref["hasTunnelSecret"])
         self.assertGreaterEqual(ref["perSiteTunnelSecretCount"], 1)
+
+    def test_academy_headscale_acl_json_and_unidirectional_isolation(self) -> None:
+        raw_acl = (REPO_ROOT / "templates" / "headscale-acl.hujson.tmpl").read_text(encoding="utf-8")
+        json_text = "\n".join(
+            line for line in raw_acl.splitlines() if not line.lstrip().startswith("//")
+        )
+        parsed = json.loads(json_text)
+        self.assertIn("tag:oscar-academy", parsed["tagOwners"])
+        self.assertEqual(parsed["tagOwners"]["tag:oscar-academy"], ["oscar-academy@"])
+        acls = parsed["acls"]
+        self.assertTrue(
+            any(
+                rule.get("action") == "accept"
+                and rule.get("src") == ["tag:oscar-hub-gateway"]
+                and rule.get("dst") == ["tag:oscar-academy:18445"]
+                for rule in acls
+            ),
+            "Missing strict unidirectional tag:oscar-hub-gateway -> tag:oscar-academy:18445 rule",
+        )
+        for rule in acls:
+            for src in rule.get("src", []):
+                self.assertNotIn("oscar-academy", src, f"Academy must never initiate traffic: {rule}")
+            for dst in rule.get("dst", []):
+                if "oscar-academy" in dst:
+                    self.assertEqual(dst, "tag:oscar-academy:18445")
+
+    def test_academy_caddy_template_and_site_cors_isolation(self) -> None:
+        site_tmpl = (REPO_ROOT / "templates" / "caddy-site.caddy.tmpl").read_text(encoding="utf-8")
+        self.assertIn("hub-gateway|academy|[a-z0-9-]+-sandbox", site_tmpl)
+
+        ac_tmpl = (REPO_ROOT / "templates" / "caddy-academy.caddy.tmpl").read_text(encoding="utf-8")
+        for required in (
+            "import oscar_security_headers",
+            "import oscar_strip_spoofed_identity",
+            "request_header -X-Oscar-Academy-Secret",
+            "request_header -X-Oscar-Academy-User",
+            "request_header -X-Oscar-Academy-Groups",
+            "request_header -X-Oscar-Tunnel-Secret",
+            "import oscar_reject_unsafe_paths",
+            "import oscar_authentik_forward_auth",
+            "flush_interval -1",
+            "header_up X-Oscar-Academy-User {http.request.header.X-Authentik-Username}",
+            "header_up X-Oscar-Academy-Groups {http.request.header.X-Authentik-Groups}",
+            "header_down -Access-Control-Allow-Origin",
+            "header_down -Access-Control-Allow-Credentials",
+        ):
+            self.assertIn(required, ac_tmpl)
+        self.assertNotIn("@federation_bearer", ac_tmpl)
+        self.assertNotIn('Access-Control-Allow-Credentials "true"', ac_tmpl)
+        self.assertLess(
+            ac_tmpl.index("request_header -X-Oscar-Academy-Secret"),
+            ac_tmpl.index("__ACADEMY_SECRET_HEADER_LINE__"),
+        )
+
+    def test_academy_overview_omitted_when_unconfigured_and_surfaced_when_configured(self) -> None:
+        # 1. Unconfigured -> /api/hub/overview omits 'academy' completely (zero visual noise)
+        code, ov, _ = self._req("GET", "/api/hub/overview")
+        self.assertEqual(code, 200)
+        self.assertNotIn("academy", ov)
+
+        # 2. Configure Academy in tunnel mode + online WireGuard peer
+        (self.console_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "agentActive": True,
+                    "updatedAt": "2026-12-06T07:00:00Z",
+                    "wireguardNodes": [
+                        {"name": "oscar-north-gate", "online": True, "ipv4": "100.64.0.5"},
+                        {
+                            "name": "oscar-academy",
+                            "online": True,
+                            "ipv4": "100.64.0.9",
+                            "lastSeen": "2026-12-06T07:00:00Z",
+                        },
+                    ],
+                    "containers": [{"service": "caddy", "state": "running", "health": "healthy"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.meta_dir / "academy.json").write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "slug": "academy",
+                    "displayName": "OSCAR Academy",
+                    "mode": "tunnel",
+                    "nodeName": "oscar-academy",
+                    "localUpstream": "",
+                    "hostname": "academy.hub.example.org",
+                    "url": "https://academy.hub.example.org/",
+                    "maintenanceMode": False,
+                    "maintenanceReason": "",
+                    "maintenanceAllowUsers": ["tyroneharris"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.secrets_dir / "academy-secrets").mkdir(parents=True, exist_ok=True)
+        (self.secrets_dir / "academy-secrets" / "academy.txt").write_text(
+            "a" * 64 + "\n", encoding="utf-8"
+        )
+
+        # Hub Admin sees full academy metadata including WireGuard IP
+        code_adm, ov_adm, _ = self._req("GET", "/api/hub/overview")
+        self.assertEqual(code_adm, 200)
+        self.assertIn("academy", ov_adm)
+        ac_adm = ov_adm["academy"]
+        self.assertTrue(ac_adm["enabled"])
+        self.assertEqual(ac_adm["url"], "https://academy.hub.example.org/")
+        self.assertEqual(ac_adm["displayName"], "OSCAR Academy")
+        self.assertEqual(ac_adm["mode"], "tunnel")
+        self.assertTrue(ac_adm["online"])
+        self.assertEqual(ac_adm["wireguardIp"], "100.64.0.9")
+        self.assertEqual(ac_adm["nodeName"], "oscar-academy")
+
+        # Hub Admin can reveal Academy shared secret via POST /api/hub/admin/sso-secrets
+        sec_code, sec_body, _ = self._req("POST", "/api/hub/admin/sso-secrets", body={})
+        self.assertEqual(sec_code, 200)
+        self.assertEqual(sec_body.get("academySecret"), "a" * 64)
+
+        # Non-Hub-Admin sees Academy launch card data without internal WireGuard IP/nodeName/allowUsers (L-10)
+        op_hdrs = {"X-Authentik-Username": "op1", "X-Authentik-Groups": "oscar-operators"}
+        code_op, ov_op, _ = self._req("GET", "/api/hub/overview", headers=op_hdrs)
+        self.assertEqual(code_op, 200)
+        self.assertIn("academy", ov_op)
+        ac_op = ov_op["academy"]
+        self.assertTrue(ac_op["enabled"])
+        self.assertEqual(ac_op["url"], "https://academy.hub.example.org/")
+        self.assertEqual(ac_op["displayName"], "OSCAR Academy")
+        self.assertTrue(ac_op["online"])
+        self.assertEqual(ac_op["wireguardIp"], "")
+        self.assertEqual(ac_op["nodeName"], "")
+        self.assertEqual(ac_op["maintenanceAllowUsers"], [])
+
+        # 3. Local-upstream mode surfaces online=True and hides internal localUpstream from non-admins
+        (self.meta_dir / "academy.json").write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "slug": "academy",
+                    "displayName": "OSCAR Academy",
+                    "mode": "local-upstream",
+                    "nodeName": "",
+                    "localUpstream": "198.51.100.25:18445",
+                }
+            ),
+            encoding="utf-8",
+        )
+        _, ov_local_adm, _ = self._req("GET", "/api/hub/overview")
+        self.assertEqual(ov_local_adm["academy"]["mode"], "local-upstream")
+        self.assertTrue(ov_local_adm["academy"]["online"])
+        self.assertEqual(ov_local_adm["academy"]["localUpstream"], "198.51.100.25:18445")
+        _, ov_local_op, _ = self._req("GET", "/api/hub/overview", headers=op_hdrs)
+        self.assertEqual(ov_local_op["academy"]["localUpstream"], "")
+
+        # 4. Symlink academy.json is rejected & omitted
+        (self.meta_dir / "academy.json").unlink()
+        (self.meta_dir / "academy.json").symlink_to(self.meta_dir / "hub.env")
+        _, ov_sym, _ = self._req("GET", "/api/hub/overview")
+        self.assertNotIn("academy", ov_sym)
 
 
 if __name__ == "__main__":

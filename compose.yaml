@@ -264,6 +264,7 @@ services:
       HUB_CONSOLE_INTERNAL_SECRET: "${HUB_CONSOLE_INTERNAL_SECRET:?HUB_CONSOLE_INTERNAL_SECRET required}"
       HUB_ENV_FILE: "/state/meta/hub.env"
       HUB_SITES_DIR: "/state/meta/sites"
+      HUB_ACADEMY_FILE: "/state/meta/academy.json"
       HUB_VERSIONS_FILE: "/state/versions.env"
       HUB_BACKUPS_DIR: "/state/backups"
       HUB_CONSOLE_DIR: "/state/console"

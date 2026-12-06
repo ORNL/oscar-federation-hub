@@ -6,16 +6,16 @@ __SITE_SLUG__.__HUB_DOMAIN__ {
 	import oscar_security_headers
 
 	# Non-credentialed CORS for Bearer-authenticated Multi-Node Federation only.
-	# Explicitly excludes Practice Sandboxes (*-sandbox) and Hub control-plane subdomains.
+	# Explicitly excludes Practice Sandboxes (*-sandbox), OSCAR Academy, and Hub control-plane subdomains.
 	@federation_cors_origin {
 		header_regexp fed_origin Origin ^https://[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\.__HUB_DOMAIN_ESCAPED__$
-		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|[a-z0-9-]+-sandbox)\.__HUB_DOMAIN_ESCAPED__$
+		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|academy|[a-z0-9-]+-sandbox)\.__HUB_DOMAIN_ESCAPED__$
 	}
 	@hub_cors_preflight {
 		method OPTIONS
 		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
 		header_regexp fed_origin Origin ^https://[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\.__HUB_DOMAIN_ESCAPED__$
-		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|[a-z0-9-]+-sandbox)\.__HUB_DOMAIN_ESCAPED__$
+		not header_regexp excluded_origin Origin ^https://(auth|vpn|portal|console|api|www|hub-gateway|academy|[a-z0-9-]+-sandbox)\.__HUB_DOMAIN_ESCAPED__$
 	}
 	@federation_bearer {
 		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps

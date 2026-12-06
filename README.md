@@ -15,7 +15,7 @@ Designed for non-IT administrators and periodic security patching, `oscar-federa
 
 - **Zero Client VPN Needed for Operators:** Only the Hub (`hub-tailscale`) and field OSCAR servers (`oscar-tunnel`) join the Headscale WireGuard mesh. Operators and reviewers simply open `https://<site>.<hub-domain>` in any browser with real public HTTPS (so Passkeys work on Windows, macOS, iOS, and Android with zero Root CA install).
 - **100% Unprivileged Zero-Capability Containers & Segmented Networks:** `hub-tailscale`, `hub-console`, `authentik-server`, `authentik-worker`, `headscale`, and `caddy` run with `cap_drop: ALL` and `no-new-privileges: true` (zero `/var/run/docker.sock` mount), separated across 5 least-privilege Docker networks (`caddy_edge_net`, `authentik_db_net` `internal: true`, `console_net`, `headscale_net`, `tunnel_net`) so only `caddy` can reach `hub-tailscale:1055` or `headscale:8080`.
-- **Zero Lateral Movement & Mandatory Per-Site Tunnel Secrets:** Headscale's Hub-and-Spoke ACL (`templates/headscale-acl.hujson.tmpl`) permits *only* `tag:oscar-hub-gateway` to connect to `tag:oscar-site` on ports `443` (live OSCAR) and `18444` (Practice Sandbox proxy). Every registered site uses its own dedicated per-site tunnel shared secret (`state/secrets/site-tunnel-secrets/<slug>.txt` -> root-only `0600` `/etc/caddy/site-secrets/<slug>.caddy`, with zero shared global tunnel secret), and cross-subdomain credentialed CORS is blocked across all sites and sandboxes.
+- **Zero Lateral Movement & Mandatory Per-Site Tunnel Secrets:** Headscale's Hub-and-Spoke ACL (`templates/headscale-acl.hujson.tmpl`) permits *only* `tag:oscar-hub-gateway` to connect to `tag:oscar-site` on ports `443` (live OSCAR) and `18444` (Practice Sandbox proxy), and to `tag:oscar-academy` on port `18445` (Multi-Tenant OSCAR Academy). Neither operational sites nor Academy hosts can connect laterally to one another or to the Hub control plane. Every registered site uses its own dedicated per-site tunnel shared secret (`state/secrets/site-tunnel-secrets/<slug>.txt` -> root-only `0600` `/etc/caddy/site-secrets/<slug>.caddy`, with zero shared global tunnel secret), Academy uses its own dedicated 32-byte shared secret (`X-Oscar-Academy-Secret`), and cross-subdomain credentialed CORS is blocked across all sites, sandboxes, and Academy.
 - **Offline Local Passkeys Always Preserved & Hardware/Biometric UV:** Each OSCAR server keeps local `authSource = "local"` accounts and offline hardware/platform Passkeys untouched on the LAN if wide-area connectivity drops. Hub Passkey flows enforce `user_verification: required` (biometric or PIN).
 - **Instant Access Revocation:** Because Caddy checks Authentik's embedded forward-auth outpost directly on requests (and OIDC + forward-auth both enforce `policy-oscar-require-role-group`), disabling a user or changing their OSCAR role revokes active Authentik sessions immediately across all sites.
 - **Encrypted Backups & Signed Upgrades:** `backup` creates AES-256-CBC (PBKDF2 600,000 iterations) encrypted `.tar.gz.enc` archives using root-only `state/secrets/hub-backup-key.txt` (never mounted into `hub-console`); `upgrade --pull` verifies `root:root` repository ownership and cryptographic git commit/tag signatures (`state/trusted-git-signers` or GPG keyring, with explicit `--allow-unsigned` break-glass CLI override).
@@ -30,7 +30,7 @@ Designed for non-IT administrators and periodic security patching, `oscar-federa
    - Inbound **UDP `3478`** recommended (Headscale STUN for direct UDP WireGuard; sites behind strict firewalls automatically fall back to outbound **TCP `443`** DERP)
 2. Wildcard DNS pointing to the Hub's public IP:
    - `hub.example.org` → Hub IP
-   - `*.hub.example.org` → Hub IP (covers `auth.*`, `vpn.*`, `<site>.*`, and `<site>-sandbox.*`)
+   - `*.hub.example.org` → Hub IP (covers `auth.*`, `vpn.*`, `academy.*`, `<site>.*`, and `<site>-sandbox.*`)
 
 ---
 
@@ -93,6 +93,33 @@ sudo ./oscar-hub.sh invite-user j.rivera \
 
 See **[docs/OSCAR_NODE_SETUP.md](docs/OSCAR_NODE_SETUP.md)** for wiring **Trusted Tunnel Header SSO (`X-Authentik-Username` + `X-Authentik-Groups`)**, **OIDC SSO**, **Multi-Node Federation (`oscar_fed_*`)**, and offline local break-glass accounts.
 
+### Optional — Publish Multi-Tenant OSCAR Academy (`ORNL/oscar#187`)
+
+To give evaluators, testers, and trainees their own collision-free **Personal Isolated Sandbox** at `https://academy.<hub-domain>/` (authenticated purely via Caddy + Authentik `forward_auth` + a dedicated 32-byte `X-Oscar-Academy-Secret`, isolated from operational sites and OIDC callbacks):
+
+```bash
+# Default WireGuard tunnel mode (tag:oscar-academy -> :18445 only)
+sudo ./oscar-hub.sh add-academy \
+  --slug academy \
+  --display-name "OSCAR Academy" \
+  --node-name oscar-academy
+
+# Or route to a co-located / LAN Academy host instead of WireGuard
+sudo ./oscar-hub.sh add-academy --local-upstream 198.51.100.25:18445
+
+# Inspect Academy route, mode, and WireGuard peer online status
+sudo ./oscar-hub.sh academy-status
+
+# Put Academy into Testing / Maintenance Mode (Hub Admins bypass)
+sudo ./oscar-hub.sh maintenance on academy --reason "Updating training curriculum"
+sudo ./oscar-hub.sh maintenance off academy
+
+# Cleanly remove Academy route, secret, metadata, and WireGuard peer
+sudo ./oscar-hub.sh remove-academy
+```
+
+When Academy is enabled, an **OSCAR Academy (Personal Isolated Sandbox)** launch card appears automatically on the Hub Control Center and landing portal; when unconfigured, it remains completely hidden. The `academy` slug is reserved so operational `add-site` registrations cannot collide with `academy.<hub-domain>`.
+
 ---
 
 ## Day-2 Administration (Browser UI & CLI) & Breaking-Change Protection
@@ -134,6 +161,11 @@ sudo ./oscar-hub.sh upgrade --pull
 
 # Remove a decommissioned site (revokes WireGuard access & removes Caddy routes immediately)
 sudo ./oscar-hub.sh remove-site north-gate
+
+# Publish, inspect, or remove Multi-Tenant OSCAR Academy
+sudo ./oscar-hub.sh add-academy
+sudo ./oscar-hub.sh academy-status
+sudo ./oscar-hub.sh remove-academy
 ```
 
 ---

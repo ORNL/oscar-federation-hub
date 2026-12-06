@@ -19,9 +19,11 @@ versions_file="$repo_root/versions.env"
 state_dir="${OSCAR_HUB_STATE_DIR:-$repo_root/state}"
 secrets_dir="$state_dir/secrets"
 site_tunnel_secrets_dir="$secrets_dir/site-tunnel-secrets"
+academy_secrets_dir="$secrets_dir/academy-secrets"
 tokens_dir="$state_dir/tokens"
 rendered_dir="$state_dir/rendered"
 sites_dir="$state_dir/sites"
+academy_file="$state_dir/academy.json"
 backups_dir="$state_dir/backups"
 headscale_cfg_dir="$state_dir/headscale/config"
 caddy_dir="$state_dir/caddy"
@@ -67,7 +69,7 @@ valid_dns_name() {
     [[ $value =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && $value == *.* && $value != *..* ]]
 }
 
-is_reserved_slug() {
+is_core_reserved_slug() {
     local value=$1
     case $value in
         hub-gateway|oscar-hub-gateway|auth|vpn|portal|console|api|www|admin|headscale|authentik|caddy|sandbox|status|healthz|metrics|*-sandbox|oscar-hub-*)
@@ -79,9 +81,98 @@ is_reserved_slug() {
     esac
 }
 
+is_reserved_slug() {
+    local value=$1
+    if [[ $value == "academy" ]] || is_core_reserved_slug "$value"; then
+        return 0
+    fi
+    return 1
+}
+
 valid_slug() {
     local value=$1
     [[ $value =~ ^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$ ]] && ! is_reserved_slug "$value"
+}
+
+valid_academy_slug() {
+    local value=$1
+    [[ $value =~ ^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$ ]] && ! is_core_reserved_slug "$value"
+}
+
+valid_academy_node_name() {
+    local value=$1
+    [[ $value =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+        && [[ $value != "oscar-hub-gateway" && $value != "hub-gateway" ]]
+}
+
+valid_local_upstream() {
+    local value=$1
+    python3 - "$value" <<'PY'
+import ipaddress, re, sys
+
+val = sys.argv[1].strip()
+if not val or any(ch in val for ch in ' \t\r\n"\'`{};/?#@\\'):
+    sys.exit(1)
+m = re.fullmatch(r'(\[[0-9A-Fa-f:]+\]|[^:]+):([0-9]{1,5})', val)
+if not m:
+    sys.exit(1)
+host, port_str = m.group(1), m.group(2)
+if port_str.startswith("0"):
+    sys.exit(1)
+port = int(port_str)
+if port < 1 or port > 65535:
+    sys.exit(1)
+
+blocked_hosts = {
+    "headscale",
+    "authentik-server",
+    "authentik-worker",
+    "authentik-postgres",
+    "hub-console",
+    "hub-tailscale",
+    "caddy",
+    "169.254.169.254",
+    "metadata.google.internal",
+}
+host_clean = host.lower().rstrip(".")
+if host_clean in blocked_hosts:
+    sys.exit(1)
+
+if host_clean in ("localhost", "127.0.0.1", "[::1]") and port == 2019:
+    sys.exit(1)
+
+if host.startswith("[") and host.endswith("]"):
+    try:
+        ip = ipaddress.IPv6Address(host[1:-1])
+        if ip.is_loopback and port == 2019:
+            sys.exit(1)
+    except ValueError:
+        sys.exit(1)
+else:
+    try:
+        ip = ipaddress.IPv4Address(host)
+        if str(ip) == "169.254.169.254" or (ip.is_loopback and port == 2019):
+            sys.exit(1)
+    except ValueError:
+        if not re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?', host) or ".." in host:
+            sys.exit(1)
+PY
+}
+
+get_configured_academy_slug() {
+    [[ -f $academy_file && ! -L $academy_file ]] || return 0
+    python3 - "$academy_file" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        d = json.load(fh)
+    if isinstance(d, dict) and d.get("enabled"):
+        slug = str(d.get("slug") or "").strip().lower()
+        if slug:
+            print(slug)
+except Exception:
+    pass
+PY
 }
 
 valid_job_id() {
@@ -440,23 +531,31 @@ sync_console_runtime_files() {
         "$console_dir" "$console_staging_dir" "$console_data_dir" \
         "$console_jobs_dir" "$console_queue_dir" "$console_meta_dir" \
         "$console_meta_dir/sites" "$console_secrets_dir" \
-        "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"; do
+        "$console_secrets_dir/site-tunnel-secrets" \
+        "$console_secrets_dir/academy-secrets" "$backups_dir"; do
         [[ ! -L $check_dir ]] || fail "Refusing to operate on symlink directory: $check_dir"
     done
 
     mkdir -p "$console_dir" "$console_staging_dir" "$console_data_dir" \
         "$console_jobs_dir" "$console_queue_dir" "$console_meta_dir/sites" \
-        "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"
+        "$console_secrets_dir/site-tunnel-secrets" "$console_secrets_dir/academy-secrets" "$backups_dir"
 
     chmod 0700 "$console_staging_dir"
     # Ensure owner-writable before refreshing mirrored read-only directories (important for non-root tests)
     chmod 0750 "$console_dir" "$console_meta_dir" "$console_meta_dir/sites" "$console_data_dir" \
-        "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"
+        "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" \
+        "$console_secrets_dir/academy-secrets" "$backups_dir"
 
     # Mirror registered site metadata for unprivileged hub-console (group 10003 read-only)
     # while preserving strict 0600 root:root permissions on state/sites/*.env.
     if [[ -f $config_file && ! -L $config_file ]]; then
         safe_atomic_write_console_file "$console_meta_dir" "hub.env" 0440 0 10003 <"$config_file"
+    fi
+
+    if [[ -f $academy_file && ! -L $academy_file ]]; then
+        safe_atomic_write_console_file "$console_meta_dir" "academy.json" 0440 0 10003 <"$academy_file"
+    else
+        rm -f -- "$console_meta_dir/academy.json"
     fi
 
     rm -f -- "$console_meta_dir/sites"/*.env
@@ -499,17 +598,29 @@ sync_console_runtime_files() {
         done
     fi
 
+    # Mirror per-academy shared secrets for Hub Admin reference display
+    rm -f -- "$console_secrets_dir/academy-secrets"/*.txt
+    if [[ -d $academy_secrets_dir && ! -L $academy_secrets_dir ]]; then
+        local ac_file ac_base
+        for ac_file in "$academy_secrets_dir"/*.txt; do
+            [[ -f $ac_file && ! -L $ac_file ]] || continue
+            ac_base=$(basename -- "$ac_file")
+            safe_atomic_write_console_file "$console_secrets_dir/academy-secrets" "$ac_base" 0440 0 10003 <"$ac_file"
+        done
+    fi
+
     chmod 0750 "$console_dir" "$console_meta_dir" "$console_meta_dir/sites" "$console_data_dir" "$backups_dir"
     chmod 0770 "$console_jobs_dir" "$console_queue_dir"
-    chmod 0700 "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets"
+    chmod 0700 "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" "$console_secrets_dir/academy-secrets"
 
     if [[ $(id -u) -eq 0 ]]; then
         chown -h 0:0 "$console_staging_dir"
         # Keep console_dir, console_data_dir, console_meta_dir, and console_secrets_dir owned by
         # root:10003 (read-only for UID 10003) so hub-console cannot plant symlinks in them.
         chown -h 0:10003 "$console_dir" "$console_data_dir" "$console_meta_dir" "$console_meta_dir/sites" \
-            "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" "$backups_dir"
-        chmod 0550 "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets"
+            "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" \
+            "$console_secrets_dir/academy-secrets" "$backups_dir"
+        chmod 0550 "$console_secrets_dir" "$console_secrets_dir/site-tunnel-secrets" "$console_secrets_dir/academy-secrets"
         # Only jobs/ and queue/ are writable by UID 10003 (never recurse chown -R into them!).
         chown -h 10003:10003 "$console_jobs_dir" "$console_queue_dir"
 
@@ -565,7 +676,7 @@ EOF
 }
 
 render_authentik_blueprint() {
-    local hub_domain oidc_client_id forward_auth_validity webauthn_uv
+    local hub_domain oidc_client_id forward_auth_validity webauthn_uv active_academy_slug
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     oidc_client_id=$(read_kv "$config_file" OIDC_CLIENT_ID)
     [[ -n $oidc_client_id ]] || oidc_client_id="oscar-federation-hub"
@@ -576,6 +687,7 @@ render_authentik_blueprint() {
         required|preferred|discouraged) ;;
         *) webauthn_uv="required" ;;
     esac
+    active_academy_slug=$(get_configured_academy_slug)
 
     # Read OIDC client secret directly from file in Python so it never appears in argv
     python3 - \
@@ -585,15 +697,18 @@ render_authentik_blueprint() {
         "$hub_domain" \
         "$oidc_client_id" \
         "$forward_auth_validity" \
-        "$webauthn_uv" <<'PY'
+        "$webauthn_uv" \
+        "$active_academy_slug" <<'PY'
 import os, re, sys
 
-tmpl_path, out_path, secret_file, domain, client_id, fa_validity, webauthn_uv = sys.argv[1:8]
+tmpl_path, out_path, secret_file, domain, client_id, fa_validity, webauthn_uv, academy_slug = sys.argv[1:9]
 with open(secret_file, "r", encoding="utf-8") as sf:
     oidc_secret = sf.read().strip()
 with open(tmpl_path, "r", encoding="utf-8") as tf:
     text = tf.read()
 escaped_domain = re.escape(domain)
+if academy_slug and academy_slug != "academy" and re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?", academy_slug):
+    text = text.replace("|hub-gateway|academy)", f"|hub-gateway|academy|{re.escape(academy_slug)})")
 text = (
     text.replace("__HUB_DOMAIN__", domain)
     .replace("__HUB_DOMAIN_ESCAPED__", escaped_domain)
@@ -659,6 +774,9 @@ PY
         rm -f -- "$caddy_site_secrets_dir/$site_slug.caddy"
     fi
 
+    local active_academy_slug
+    active_academy_slug=$(get_configured_academy_slug)
+
     python3 - \
         "$repo_root/templates/caddy-site.caddy.tmpl" \
         "$caddy_sites_dir/$site_slug.caddy" \
@@ -668,7 +786,8 @@ PY
         "$secret_header_line" \
         "$maint_mode" \
         "$maint_reason" \
-        "$maint_allow" <<'PY'
+        "$maint_allow" \
+        "$active_academy_slug" <<'PY'
 import html
 import json
 import os
@@ -685,10 +804,14 @@ import sys
     maint_mode,
     maint_reason,
     maint_allow,
-) = sys.argv[1:10]
+    academy_slug,
+) = sys.argv[1:11]
 
 with open(tmpl_path, "r", encoding="utf-8") as fh:
-    lines = fh.read().splitlines()
+    raw_tmpl = fh.read()
+if academy_slug and academy_slug != "academy" and re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?", academy_slug):
+    raw_tmpl = raw_tmpl.replace("|hub-gateway|academy|", f"|hub-gateway|academy|{re.escape(academy_slug)}|")
+lines = raw_tmpl.splitlines()
 escaped_domain = re.escape(domain)
 
 maint_matchers = ""
@@ -857,6 +980,226 @@ os.replace(tmp, out_path)
 PY
 }
 
+render_academy_caddyfile() {
+    [[ -f $academy_file && ! -L $academy_file ]] || return 0
+    local hub_domain
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    mkdir -p "$caddy_sites_dir" "$caddy_site_secrets_dir" "$academy_secrets_dir"
+    chmod 0700 "$caddy_site_secrets_dir" "$academy_secrets_dir"
+
+    local ac_slug
+    ac_slug=$(get_configured_academy_slug)
+    if [[ -z $ac_slug ]] || ! valid_academy_slug "$ac_slug"; then
+        return 0
+    fi
+
+    local ac_secret_file="$academy_secrets_dir/$ac_slug.txt"
+    ensure_secret_file "$ac_secret_file" 32 >/dev/null
+
+    # Write per-academy secret snippet inside 0700 root-only caddy/site-secrets/
+    # without exposing raw secret in argv or 0644 caddy/sites/<slug>.caddy.
+    python3 - "$ac_secret_file" "$caddy_site_secrets_dir/$ac_slug.caddy" <<'PY'
+import os, sys
+sec_file, out_file = sys.argv[1:3]
+with open(sec_file, "r", encoding="utf-8") as fh:
+    secret = fh.read().strip()
+if not secret or '"' in secret or "\n" in secret or "\r" in secret:
+    sys.exit("Invalid per-academy shared secret")
+tmp = f"{out_file}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as of:
+        of.write(f'header_up X-Oscar-Academy-Secret "{secret}"\n')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out_file)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+
+    local secret_header_line="			import /etc/caddy/site-secrets/$ac_slug.caddy"
+
+    python3 - \
+        "$repo_root/templates/caddy-academy.caddy.tmpl" \
+        "$academy_file" \
+        "$caddy_sites_dir/$ac_slug.caddy" \
+        "$hub_domain" \
+        "$secret_header_line" <<'PY'
+import html
+import json
+import os
+import re
+import sys
+
+tmpl_path, meta_path, out_path, domain, secret_line = sys.argv[1:6]
+with open(meta_path, "r", encoding="utf-8") as mf:
+    meta = json.load(mf)
+if not isinstance(meta, dict) or not meta.get("enabled"):
+    sys.exit(0)
+
+slug = str(meta.get("slug") or "academy").strip().lower()
+display_name = str(meta.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy"
+mode = str(meta.get("mode") or "tunnel").strip().lower()
+node_name = str(meta.get("nodeName") or "oscar-academy").strip().lower()
+local_upstream = str(meta.get("localUpstream") or "").strip()
+maint_mode = bool(meta.get("maintenanceMode", False))
+maint_reason = str(meta.get("maintenanceReason") or "").strip() or "Down for scheduled maintenance / automated testing"
+raw_allow = meta.get("maintenanceAllowUsers") or []
+if isinstance(raw_allow, str):
+    raw_allow = [u.strip() for u in raw_allow.split(",") if u.strip()]
+allow_users = [
+    str(u).strip()
+    for u in raw_allow
+    if str(u).strip() and re.fullmatch(r"[A-Za-z0-9._-]+", str(u).strip())
+]
+
+if mode == "local-upstream" and local_upstream:
+    upstream_url = f"http://{local_upstream}"
+    transport_block = (
+        "\t\t\ttransport http {\n"
+        "\t\t\t\tdial_timeout 10s\n"
+        "\t\t\t}"
+    )
+else:
+    mode = "tunnel"
+    upstream_url = f"http://{node_name}.oscar.internal:18445"
+    transport_block = (
+        "\t\t\ttransport http {\n"
+        "\t\t\t\tnetwork_proxy url socks5://hub-tailscale:1055\n"
+        "\t\t\t\tdial_timeout 10s\n"
+        "\t\t\t}"
+    )
+
+maint_matchers = ""
+maint_guard = ""
+if maint_mode:
+    user_not_line = ""
+    if allow_users:
+        escaped_users = "|".join(re.escape(u) for u in allow_users)
+        user_not_line = f'\n\t\tnot header_regexp maint_user X-Authentik-Username "^(?i)({escaped_users})$"'
+
+    maint_matchers = (
+        "\t@maintenance_api_blocked {\n"
+        "\t\tpath /sensorhub/* /api/*\n"
+        '\t\tnot header_regexp maint_group X-Authentik-Groups "(^|\\|)\\s*authentik Admins\\s*(\\||$)"'
+        f"{user_not_line}\n"
+        "\t}\n"
+        "\t@maintenance_page_blocked {\n"
+        "\t\tnot path /sensorhub/* /api/*\n"
+        '\t\tnot header_regexp maint_group X-Authentik-Groups "(^|\\|)\\s*authentik Admins\\s*(\\||$)"'
+        f"{user_not_line}\n"
+        "\t}"
+    )
+
+    api_json = json.dumps(
+        {
+            "status": "maintenance",
+            "site": slug,
+            "displayName": display_name,
+            "message": maint_reason,
+        },
+        ensure_ascii=True,
+    )
+    api_json_safe = api_json.replace("`", "'").replace("{", "\\{").replace("}", "\\}")
+    esc_display = html.escape(display_name, quote=True).replace("{", "&#123;").replace("}", "&#125;")
+    esc_reason = html.escape(maint_reason, quote=True).replace("{", "&#123;").replace("}", "&#125;")
+    esc_host = html.escape(f"{slug}.{domain}", quote=True)
+    esc_hub = html.escape(domain, quote=True)
+
+    maint_html = (
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "  <meta charset=\"utf-8\">\n"
+        "  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+        "  <meta http-equiv=\"refresh\" content=\"30\">\n"
+        f"  <title>{esc_display} — Down for Testing / Maintenance</title>\n"
+        "  <style>\n"
+        "    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1220;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:24px}\n"
+        "    .card{max-width:560px;width:100%;background:#111c32;border:1px solid #f59e0b66;border-radius:14px;padding:28px 32px;box-shadow:0 20px 50px rgba(0,0,0,.45)}\n"
+        "    .pill{display:inline-block;background:#f59e0b22;color:#fbbf24;border:1px solid #f59e0b66;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}\n"
+        "    h1{margin:14px 0 8px;font-size:24px;color:#f8fafc}\n"
+        "    .host{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#94a3b8;margin-bottom:18px}\n"
+        "    .reason{background:#0b1220;border-left:3px solid #f59e0b;border-radius:6px;padding:12px 14px;color:#fde68a;font-size:15px;line-height:1.5;margin-bottom:18px}\n"
+        "    p{margin:0 0 12px;color:#cbd5e1;font-size:14px;line-height:1.6}\n"
+        "    .actions{margin-top:20px;display:flex;gap:12px;flex-wrap:wrap}\n"
+        "    a{display:inline-block;padding:9px 16px;border-radius:8px;text-decoration:none;font-size:14px;font-weight:600;background:#1e293b;color:#f8fafc;border:1px solid #334155}\n"
+        "    a:hover{background:#334155}\n"
+        "  </style>\n"
+        "</head>\n"
+        "<body>\n"
+        "  <main class=\"card\" role=\"status\" aria-live=\"polite\">\n"
+        "    <span class=\"pill\">Down &middot; Testing / Maintenance</span>\n"
+        f"    <h1>{esc_display} is Temporarily Unavailable</h1>\n"
+        f"    <div class=\"host\">{esc_host}</div>\n"
+        f"    <div class=\"reason\">{esc_reason}</div>\n"
+        "    <p>OSCAR Academy is currently restricted to Hub Administrators while maintenance or automated testing is running.</p>\n"
+        "    <p>This page checks automatically every 30 seconds and will return to normal as soon as maintenance completes.</p>\n"
+        "    <div class=\"actions\">\n"
+        f"      <a href=\"https://{esc_hub}/\">Return to OSCAR Hub Portal</a>\n"
+        "    </div>\n"
+        "  </main>\n"
+        "</body>\n"
+        "</html>"
+    )
+
+    maint_guard = (
+        "\t\thandle @maintenance_api_blocked {\n"
+        '\t\t\theader Content-Type "application/json; charset=utf-8"\n'
+        '\t\t\theader Retry-After "300"\n'
+        '\t\t\theader Cache-Control "no-store, no-cache, must-revalidate"\n'
+        f"\t\t\trespond `{api_json_safe}` 503\n"
+        "\t\t}\n"
+        "\t\thandle @maintenance_page_blocked {\n"
+        '\t\t\theader Content-Type "text/html; charset=utf-8"\n'
+        '\t\t\theader Retry-After "300"\n'
+        '\t\t\theader Cache-Control "no-store, no-cache, must-revalidate"\n'
+        "\t\t\trespond <<OSCAR_MAINT_HTML\n"
+        f"{maint_html}\n"
+        "OSCAR_MAINT_HTML 503\n"
+        "\t\t}\n"
+        '\t\theader X-Oscar-Maintenance-Bypass "1"'
+    )
+
+with open(tmpl_path, "r", encoding="utf-8") as tf:
+    lines = tf.read().splitlines()
+
+out_lines = []
+for line in lines:
+    if line == "__ACADEMY_SECRET_HEADER_LINE__":
+        if secret_line:
+            out_lines.append(secret_line)
+        continue
+    if line == "__ACADEMY_TRANSPORT_BLOCK__":
+        out_lines.append(transport_block)
+        continue
+    if line == "__MAINTENANCE_MATCHERS_BLOCK__":
+        if maint_matchers:
+            out_lines.append(maint_matchers)
+        continue
+    if line == "__MAINTENANCE_GUARD_BLOCK__":
+        if maint_guard:
+            out_lines.append(maint_guard)
+        continue
+    out_lines.append(
+        line.replace("__ACADEMY_SLUG__", slug)
+        .replace("__ACADEMY_DISPLAY_NAME__", display_name)
+        .replace("__ACADEMY_UPSTREAM_MODE__", mode)
+        .replace("__ACADEMY_UPSTREAM_URL__", upstream_url)
+        .replace("__HUB_DOMAIN__", domain)
+    )
+
+tmp = f"{out_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as of:
+    of.write("\n".join(out_lines) + "\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, out_path)
+PY
+}
+
 render_all_site_caddyfiles() {
     local hub_domain admin_email esc_domain esc_email site_file slug display trusted m_mode m_reason m_allow
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
@@ -883,6 +1226,9 @@ render_all_site_caddyfiles() {
         fi
         render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "${m_mode:-false}" "$m_reason" "$m_allow"
     done
+    if [[ -f $academy_file && ! -L $academy_file ]]; then
+        render_academy_caddyfile
+    fi
 }
 
 render_portal_html() {
@@ -894,16 +1240,46 @@ render_portal_html() {
         "$repo_root/templates/hub-portal.html.tmpl" \
         "$portal_dir/index.html" \
         "$sites_dir" \
+        "$academy_file" \
         "$hub_domain" \
         "$HEADSCALE_VERSION" \
         "$TAILSCALE_VERSION" \
         "$CADDY_VERSION" \
         "$AUTHENTIK_VERSION" \
         "$POSTGRES_VERSION" <<'PY'
-import html, os, pathlib, re, sys
+import html, json, os, pathlib, re, sys
 
-tmpl_path, out_path, sites_dir, hub_domain, v_hs, v_ts, v_caddy, v_ak, v_pg = sys.argv[1:10]
+tmpl_path, out_path, sites_dir, academy_path_str, hub_domain, v_hs, v_ts, v_caddy, v_ak, v_pg = sys.argv[1:11]
 slug_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\Z")
+esc_dom = html.escape(hub_domain, quote=True)
+
+academy_block = ""
+academy_path = pathlib.Path(academy_path_str)
+if academy_path.is_file() and not academy_path.is_symlink():
+    try:
+        ac_data = json.loads(academy_path.read_text(encoding="utf-8"))
+    except Exception:
+        ac_data = None
+    if isinstance(ac_data, dict) and ac_data.get("enabled"):
+        ac_slug = str(ac_data.get("slug") or "academy").strip().lower()
+        if slug_re.match(ac_slug):
+            ac_display = str(ac_data.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy"
+            if "personal isolated sandbox" in ac_display.lower():
+                ac_title = ac_display
+            else:
+                ac_title = f"{ac_display} (Personal Isolated Sandbox)"
+            esc_ac_title = html.escape(ac_title, quote=True)
+            academy_block = (
+                f'      <article class="card academy-card">\n'
+                f'        <h3>{esc_ac_title}</h3>\n'
+                f'        <p class="sub">Launch your own private, collision-free OSCAR training sandbox with guided labs and zero impact on operational lanes.</p>\n'
+                f'        <div class="slug">{ac_slug}.{esc_dom}</div>\n'
+                f'        <div class="actions">\n'
+                f'          <a class="btn btn-sandbox" href="https://{ac_slug}.{esc_dom}/">Launch OSCAR Academy</a>\n'
+                f'        </div>\n'
+                f'      </article>\n'
+            )
+
 cards = []
 sites_path = pathlib.Path(sites_dir)
 if sites_path.is_dir():
@@ -920,7 +1296,6 @@ if sites_path.is_dir():
             continue
         display = kv.get("SITE_DISPLAY_NAME") or f"OSCAR Site ({slug})"
         esc_display = html.escape(display, quote=True)
-        esc_dom = html.escape(hub_domain, quote=True)
         cards.append(
             f'        <article class="card">\n'
             f'          <h3>{esc_display}</h3>\n'
@@ -940,8 +1315,10 @@ else:
 
 tmpl = pathlib.Path(tmpl_path).read_text(encoding="utf-8")
 rendered = (
-    tmpl.replace("__SITE_CARDS_HTML__", cards_block)
-    .replace("__HUB_DOMAIN__", html.escape(hub_domain, quote=True))
+    tmpl.replace("__ACADEMY_CARD_HTML__\n", academy_block)
+    .replace("__ACADEMY_CARD_HTML__", academy_block)
+    .replace("__SITE_CARDS_HTML__", cards_block)
+    .replace("__HUB_DOMAIN__", esc_dom)
     .replace("__HEADSCALE_VERSION__", html.escape(v_hs, quote=True))
     .replace("__TAILSCALE_VERSION__", html.escape(v_ts, quote=True))
     .replace("__CADDY_VERSION__", html.escape(v_caddy, quote=True))
@@ -963,6 +1340,7 @@ reload_caddy_if_running() {
         return 0
     fi
     if run_compose ps --status running --services 2>/dev/null | grep -Fxq caddy; then
+        run_compose exec -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
         run_compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
     fi
 }
@@ -1194,6 +1572,56 @@ delete_headscale_nodes_by_hostname() {
     done < <(select_deletable_site_headscale_nodes "$nodes_json" "$hostname")
 }
 
+select_deletable_academy_headscale_nodes() {
+    local nodes_json=$1 hostname=$2
+    python3 - "$nodes_json" "$hostname" <<'PY'
+import json, sys
+
+nodes = json.loads(sys.argv[1] or "[]") or []
+target = str(sys.argv[2] or "").strip().lower()
+if not target or target in ("oscar-hub-gateway", "hub-gateway"):
+    sys.exit(0)
+
+for n in nodes:
+    if not isinstance(n, dict):
+        continue
+    all_tags = set()
+    for key in ("forced_tags", "valid_tags", "forcedTags", "validTags", "tags"):
+        val = n.get(key)
+        if isinstance(val, list):
+            all_tags.update(str(t) for t in val)
+    # Never delete the Hub gateway node or any operational site node
+    if "tag:oscar-hub-gateway" in all_tags or "tag:oscar-hub" in all_tags or "tag:oscar-site" in all_tags:
+        continue
+    if "tag:oscar-academy" not in all_tags:
+        continue
+    user_obj = n.get("user")
+    if isinstance(user_obj, dict):
+        uname = str(user_obj.get("name") or "")
+        if uname and uname != "oscar-academy":
+            continue
+    node_name = str(n.get("name") or "").lower()
+    given_name = str(n.get("given_name") or n.get("givenName") or "").lower()
+    if node_name == "oscar-hub-gateway" or given_name == "oscar-hub-gateway":
+        continue
+    if node_name == target or given_name == target:
+        print(n["id"])
+PY
+}
+
+delete_headscale_academy_nodes_by_hostname() {
+    local hostname=$1 nodes_json node_id
+    if [[ -z $hostname || $hostname == "oscar-hub-gateway" || $hostname == "hub-gateway" ]]; then
+        fail "Refusing to delete protected or empty Headscale node '$hostname'."
+    fi
+    nodes_json=$(run_compose exec -T headscale headscale nodes list -o json 2>/dev/null || printf '[]')
+    while IFS= read -r node_id; do
+        [[ -n $node_id ]] || continue
+        info "Removing Headscale Academy node id=$node_id (hostname=$hostname)..."
+        run_compose exec -T headscale headscale nodes delete -i "$node_id" --force >/dev/null
+    done < <(select_deletable_academy_headscale_nodes "$nodes_json" "$hostname")
+}
+
 usage() {
     cat <<'EOF'
 Usage: ./oscar-hub.sh <command> [options]
@@ -1228,11 +1656,33 @@ Commands:
                      <site-slug>                     Site slug to remove
                      --dry-run                       Preview removal without invoking Docker/Headscale
 
-  maintenance      Toggle per-site Testing / Maintenance Mode (non-Hub-Admins see a 503 Down/Testing page; Hub Admins bypass)
+  add-academy      Publish Multi-Tenant OSCAR Academy (Personal Isolated Sandbox) via Authentik forward-auth
+                   Options:
+                     --slug <slug>                   Subdomain slug (default: academy -> academy.<domain>)
+                     --display-name "<Label>"        Human-readable title (default: "OSCAR Academy")
+                     --node-name <hostname>          WireGuard node name in tunnel mode (default: oscar-academy)
+                     --local-upstream <host:port>    Direct local/LAN upstream instead of WireGuard tunnel
+                     --expire-in <duration>          Tunnel enrollment key lifetime (default: 24h)
+                     --rotate-secret                 Rotate the dedicated 32-byte per-academy shared secret
+                     --no-mint-key                   Update Caddy route without minting a new WireGuard key
+                     --quiet                         Suppress verbose instructions and file-path hints
+                     --dry-run                       Render configs/secrets without invoking Docker/Headscale
+
+  remove-academy   Remove OSCAR Academy route, metadata, per-academy secret, and WireGuard node
+                   Options:
+                     --slug <slug>                   Academy slug (default: configured slug or academy)
+                     --quiet                         Suppress informational output
+                     --dry-run                       Preview removal without invoking Docker/Headscale
+
+  academy-status   Show OSCAR Academy enabled/disabled status, URL, upstream mode, and peer health
+                   Options:
+                     --json                          Emit machine-readable JSON status
+
+  maintenance      Toggle per-site or Academy Testing / Maintenance Mode (non-Hub-Admins see 503; Hub Admins bypass)
                    Usage:
-                     maintenance on <site-slug> [--reason "..."] [--allow-users "u1,u2"] [--dry-run]
-                     maintenance off <site-slug> [--dry-run]
-                     maintenance status [site-slug]
+                     maintenance on <slug> [--reason "..."] [--allow-users "u1,u2"] [--dry-run]
+                     maintenance off <slug> [--dry-run]
+                     maintenance status [slug]
 
   invite-user      Create/update an Authentik user, assign OSCAR role group, and print a 2-step Passkey + Video #34 email
                    Options:
@@ -1455,25 +1905,41 @@ finally:
     os.close(stage_fd)
 PY
 
-    # Prune expired or already-enrolled single-use site enrollment keys on disk (L-11)
-    python3 - "$sites_dir" "$tokens_dir" "$console_data_dir/status.json" <<'PY'
+    # Prune expired or already-enrolled single-use site & academy enrollment keys on disk (L-11)
+    python3 - "$sites_dir" "$academy_file" "$tokens_dir" "$console_data_dir/status.json" <<'PY'
 import json, os, pathlib, time
 
-sites_dir, tokens_dir, status_path = [pathlib.Path(p) for p in os.sys.argv[1:4]]
+sites_dir, academy_path, tokens_dir, status_path = [pathlib.Path(p) for p in os.sys.argv[1:5]]
 if not tokens_dir.is_dir() or tokens_dir.is_symlink():
     raise SystemExit(0)
 
+online_names = set()
 online_slugs = set()
 try:
     if status_path.is_file() and not status_path.is_symlink():
         st_data = json.loads(status_path.read_text(encoding="utf-8"))
         for n in st_data.get("wireguardNodes", []) or []:
             if isinstance(n, dict) and n.get("online"):
-                name = str(n.get("name") or n.get("givenName") or "").lower()
-                if name.startswith("oscar-"):
-                    online_slugs.add(name[len("oscar-"):])
+                for key in ("name", "givenName"):
+                    name = str(n.get(key) or "").lower()
+                    if name:
+                        online_names.add(name)
+                        if name.startswith("oscar-"):
+                            online_slugs.add(name[len("oscar-"):])
 except Exception:
     pass
+
+academy_meta = {}
+try:
+    if academy_path.is_file() and not academy_path.is_symlink():
+        parsed_ac = json.loads(academy_path.read_text(encoding="utf-8"))
+        if isinstance(parsed_ac, dict):
+            academy_meta = parsed_ac
+except Exception:
+    pass
+ac_slug = str(academy_meta.get("slug") or "").lower()
+ac_node = str(academy_meta.get("nodeName") or "").lower()
+ac_exp = int(academy_meta.get("keyExpiresEpoch") or 0) if str(academy_meta.get("keyExpiresEpoch") or "").isdigit() else 0
 
 now = time.time()
 for kfile in tokens_dir.glob("*.key"):
@@ -1481,6 +1947,11 @@ for kfile in tokens_dir.glob("*.key"):
         continue
     slug = kfile.stem.lower()
     should_remove = slug in online_slugs
+    if not should_remove and ac_slug and slug == ac_slug:
+        if ac_node and ac_node in online_names:
+            should_remove = True
+        elif ac_exp > 0 and now >= ac_exp:
+            should_remove = True
     if not should_remove:
         env_file = sites_dir / f"{slug}.env"
         exp_epoch = 0
@@ -1806,9 +2277,9 @@ cmd_init() {
 
     load_versions
 
-    mkdir -p "$secrets_dir" "$site_tunnel_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$backups_dir" \
+    mkdir -p "$secrets_dir" "$site_tunnel_secrets_dir" "$academy_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$backups_dir" \
         "$headscale_cfg_dir" "$caddy_sites_dir" "$caddy_site_secrets_dir" "$portal_dir" "$ts_state_dir"
-    chmod 0700 "$state_dir" "$secrets_dir" "$site_tunnel_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir" "$caddy_site_secrets_dir"
+    chmod 0700 "$state_dir" "$secrets_dir" "$site_tunnel_secrets_dir" "$academy_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir" "$caddy_site_secrets_dir"
     chmod 0755 "$headscale_cfg_dir" "$caddy_dir" "$caddy_sites_dir" "$portal_dir"
     if [[ $(id -u) -eq 0 ]]; then
         chown 10002:10002 "$ts_state_dir"
@@ -1876,10 +2347,11 @@ EOF
         info "Building Hub Control Center and starting Headscale, Authentik, and Caddy containers..."
         run_compose up --build --detach --wait headscale authentik-postgres authentik-server authentik-worker hub-console caddy
 
-        info "Initializing Headscale users (oscar-hub, oscar-sites) and strict Hub-and-Spoke ACL..."
+        info "Initializing Headscale users (oscar-hub, oscar-sites, oscar-academy) and strict Hub-and-Spoke ACL..."
         local hub_uid
         hub_uid=$(ensure_headscale_user_id oscar-hub)
         ensure_headscale_user_id oscar-sites >/dev/null
+        ensure_headscale_user_id oscar-academy >/dev/null
         run_compose exec -T headscale headscale policy set -f /etc/headscale/acl.hujson
 
         if [[ ! -s "$ts_state_dir/node/tailscaled.state" ]]; then
@@ -1977,7 +2449,15 @@ cmd_add_site() {
 
     [[ -n $site_slug ]] || fail "Site slug is required (e.g. ./oscar-hub.sh add-site north-gate)."
     if is_reserved_slug "$site_slug"; then
+        if [[ $site_slug == "academy" ]]; then
+            fail "Site slug 'academy' is reserved for Multi-Tenant OSCAR Academy. Use: ./oscar-hub.sh add-academy"
+        fi
         fail "Site slug '$site_slug' is reserved and cannot be registered."
+    fi
+    local active_academy_slug
+    active_academy_slug=$(get_configured_academy_slug)
+    if [[ -n $active_academy_slug && $site_slug == "$active_academy_slug" ]]; then
+        fail "Site slug '$site_slug' is currently in use by OSCAR Academy (remove or change Academy slug first)."
     fi
     valid_slug "$site_slug" || fail "Invalid site slug '$site_slug' (use lowercase letters, digits, and hyphens)."
     valid_hs_expiration "$expire_in" || fail "Invalid --expire-in '$expire_in' (examples: 30m, 24h, 7d)."
@@ -2135,6 +2615,494 @@ cmd_remove_site() {
     reload_caddy_if_running "$dry_run"
     [[ $dry_run == true ]] || publish_host_status
     info "Removed site '$site_slug'."
+}
+
+cmd_add_academy() {
+    require_initialized
+    load_versions
+
+    local academy_slug="academy" display_name="OSCAR Academy" node_name="oscar-academy"
+    local local_upstream="" expire_in="24h" dry_run="false" quiet="false"
+    local rotate_secret="false" no_mint_key="false"
+    while (($# > 0)); do
+        case $1 in
+            --slug) academy_slug=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]'); shift 2 ;;
+            --display-name) display_name=${2:-}; shift 2 ;;
+            --node-name) node_name=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]'); shift 2 ;;
+            --local-upstream) local_upstream=${2:-}; shift 2 ;;
+            --expire-in) expire_in=${2:-}; shift 2 ;;
+            --rotate-secret) rotate_secret="true"; shift ;;
+            --no-mint-key|--no-mint-token|--no-key) no_mint_key="true"; shift ;;
+            --quiet|-q) quiet="true"; shift ;;
+            --dry-run) dry_run="true"; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "Unknown option for add-academy: $1" ;;
+        esac
+    done
+
+    [[ -n $academy_slug ]] || fail "Academy slug cannot be empty."
+    if ! valid_academy_slug "$academy_slug"; then
+        fail "Invalid or reserved Academy slug '$academy_slug' (use lowercase letters, digits, and hyphens; Hub control-plane slugs are reserved)."
+    fi
+    if [[ -f "$sites_dir/$academy_slug.env" ]]; then
+        fail "Slug '$academy_slug' is already registered as an operational OSCAR site."
+    fi
+    valid_display_name "$display_name" false || fail "Display name must be <= 100 chars without quotes, control characters, or newlines."
+    valid_hs_expiration "$expire_in" || fail "Invalid --expire-in '$expire_in' (examples: 30m, 24h, 7d)."
+
+    local mode="tunnel"
+    if [[ -n $local_upstream ]]; then
+        mode="local-upstream"
+        if ! valid_local_upstream "$local_upstream"; then
+            fail "Invalid or disallowed --local-upstream '$local_upstream' (expected <host:port>; Hub internal services and Caddy admin :2019 are forbidden)."
+        fi
+        node_name=""
+    else
+        if ! valid_academy_node_name "$node_name"; then
+            fail "Invalid --node-name '$node_name' (use lowercase letters, digits, and hyphens; oscar-hub-gateway is forbidden)."
+        fi
+        local sf sslug
+        for sf in "$sites_dir"/*.env; do
+            [[ -f $sf && ! -L $sf ]] || continue
+            sslug=$(read_kv "$sf" SITE_SLUG)
+            if [[ -n $sslug && "oscar-$sslug" == "$node_name" ]]; then
+                fail "Academy --node-name '$node_name' collides with operational site '$sslug'."
+            fi
+        done
+    fi
+
+    local hub_domain prev_slug="" prev_node="" prev_mode=""
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    mkdir -p "$academy_secrets_dir" "$caddy_site_secrets_dir" "$caddy_sites_dir" "$tokens_dir"
+    chmod 0700 "$academy_secrets_dir" "$caddy_site_secrets_dir" "$tokens_dir"
+
+    if [[ -L $academy_file ]]; then
+        fail "Refusing to operate on symlink Academy metadata file: $academy_file"
+    fi
+
+    local prev_meta_lines=""
+    if [[ -f $academy_file ]]; then
+        prev_meta_lines=$(python3 - "$academy_file" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        d = json.load(fh)
+    if isinstance(d, dict):
+        print(str(d.get("slug") or "").strip().lower())
+        print(str(d.get("nodeName") or "").strip().lower())
+        print(str(d.get("mode") or "").strip().lower())
+except Exception:
+    pass
+PY
+)
+        prev_slug=$(printf '%s\n' "$prev_meta_lines" | sed -n '1p')
+        prev_node=$(printf '%s\n' "$prev_meta_lines" | sed -n '2p')
+        prev_mode=$(printf '%s\n' "$prev_meta_lines" | sed -n '3p')
+    fi
+
+    # Clean up prior Academy route/secret files if slug changed
+    if [[ -n $prev_slug && $prev_slug != "$academy_slug" ]] && valid_academy_slug "$prev_slug"; then
+        rm -f -- \
+            "$caddy_sites_dir/$prev_slug.caddy" \
+            "$caddy_site_secrets_dir/$prev_slug.caddy" \
+            "$academy_secrets_dir/$prev_slug.txt" \
+            "$tokens_dir/$prev_slug.key"
+    fi
+    if [[ $prev_mode == "tunnel" && -n $prev_node && $prev_node != "$node_name" && $dry_run != true ]]; then
+        delete_headscale_academy_nodes_by_hostname "$prev_node"
+    fi
+
+    local academy_secret_file="$academy_secrets_dir/$academy_slug.txt"
+    if [[ $rotate_secret == true ]]; then
+        rm -f -- "$academy_secret_file"
+    fi
+    ensure_secret_file "$academy_secret_file" 32 >/dev/null
+
+    local key_expires_epoch=""
+    if [[ $mode == "tunnel" && $no_mint_key != true ]]; then
+        local exp_secs
+        exp_secs=$(hs_expiration_to_seconds "$expire_in")
+        key_expires_epoch=$(( $(date -u +%s) + exp_secs ))
+    fi
+
+    # Persist Academy metadata atomically (0600), preserving any existing maintenance fields
+    python3 - \
+        "$academy_file" \
+        "$academy_slug" \
+        "$display_name" \
+        "$mode" \
+        "$node_name" \
+        "$local_upstream" \
+        "$hub_domain" \
+        "$key_expires_epoch" <<'PY'
+import datetime as dt
+import json
+import os
+import sys
+
+meta_path, slug, display_name, mode, node_name, local_upstream, domain, exp_str = sys.argv[1:9]
+prev = {}
+if os.path.isfile(meta_path) and not os.path.islink(meta_path):
+    try:
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+        if isinstance(parsed, dict):
+            prev = parsed
+    except Exception:
+        prev = {}
+
+key_exp = int(exp_str) if exp_str.isdigit() else int(prev.get("keyExpiresEpoch") or 0)
+if mode != "tunnel":
+    key_exp = 0
+
+payload = {
+    "enabled": True,
+    "slug": slug,
+    "displayName": display_name,
+    "mode": mode,
+    "nodeName": node_name if mode == "tunnel" else "",
+    "localUpstream": local_upstream if mode == "local-upstream" else "",
+    "hostname": f"{slug}.{domain}",
+    "url": f"https://{slug}.{domain}/",
+    "keyExpiresEpoch": key_exp,
+    "maintenanceMode": bool(prev.get("maintenanceMode", False)),
+    "maintenanceReason": str(prev.get("maintenanceReason") or ""),
+    "maintenanceAllowUsers": prev.get("maintenanceAllowUsers") if isinstance(prev.get("maintenanceAllowUsers"), list) else [],
+    "maintenanceUpdatedAt": str(prev.get("maintenanceUpdatedAt") or ""),
+    "updatedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+
+tmp = f"{meta_path}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as of:
+        of.write(json.dumps(payload, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, meta_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+
+    # Ensure Headscale ACL includes tag:oscar-academy on upgraded Hubs
+    if [[ ! -f "$headscale_cfg_dir/acl.hujson" ]] || ! grep -Fq '"tag:oscar-academy"' "$headscale_cfg_dir/acl.hujson" 2>/dev/null; then
+        cp "$repo_root/templates/headscale-acl.hujson.tmpl" "$headscale_cfg_dir/acl.hujson"
+        chmod 0644 "$headscale_cfg_dir/acl.hujson"
+    fi
+
+    render_authentik_blueprint
+    render_all_site_caddyfiles
+    render_portal_html
+    sync_console_runtime_files
+    if [[ $quiet == true ]]; then
+        reload_caddy_if_running "$dry_run" >/dev/null
+    else
+        reload_caddy_if_running "$dry_run"
+    fi
+
+    local key_file="$tokens_dir/$academy_slug.key"
+    if [[ $mode == "tunnel" && $no_mint_key != true ]]; then
+        if [[ $dry_run == true ]]; then
+            printf 'dry-run-headscale-academy-preauth-key-%s\n' "$academy_slug" >"$key_file"
+            chmod 0600 "$key_file"
+        else
+            local academy_uid academy_key
+            academy_uid=$(ensure_headscale_user_id oscar-academy)
+            run_compose exec -T headscale headscale policy set -f /etc/headscale/acl.hujson >/dev/null
+            delete_headscale_academy_nodes_by_hostname "$node_name"
+            academy_key=$(run_compose exec -T headscale headscale preauthkeys create \
+                -u "$academy_uid" --tags tag:oscar-academy -e "$expire_in" -o json \
+                | python3 -c "import json, sys; print(json.load(sys.stdin)['key'])")
+            printf '%s\n' "$academy_key" >"$key_file"
+            chmod 0600 "$key_file"
+        fi
+    elif [[ $mode == "local-upstream" ]]; then
+        rm -f -- "$key_file"
+    fi
+
+    if [[ $dry_run != true ]]; then
+        publish_host_status
+    fi
+
+    if [[ $quiet == true ]]; then
+        return 0
+    fi
+
+    cat <<EOF
+
+========================================================================
+OSCAR Academy Registered: https://$academy_slug.$hub_domain/
+Display Name:             $display_name
+Upstream Mode:            $mode
+EOF
+    if [[ $mode == "tunnel" ]]; then
+        cat <<EOF
+WireGuard MagicDNS Peer:  $node_name.oscar.internal:18445
+Headscale ACL Tag:        tag:oscar-academy (strict hub-gateway -> :18445 only)
+Academy Secret File:      $academy_secret_file (0600, 32-byte hex)
+========================================================================
+EOF
+        if [[ $no_mint_key != true ]]; then
+            cat <<EOF
+Single-Use Enrollment Key File (valid $expire_in, copy securely & delete after setup):
+  $key_file
+
+1) Copy $key_file and $academy_secret_file securely to the Academy host, then run:
+   sudo bash oscar.sh academy enable-tunnel \\
+     --domain $hub_domain \\
+     --node-name $node_name \\
+     --auth-key-file /root/$academy_slug.key \\
+     --academy-secret-file /root/$academy_slug-secret.txt
+   sudo shred -u /root/$academy_slug.key /root/$academy_slug-secret.txt
+
+2) Verify Academy route & tunnel health on the Hub:
+   sudo ./oscar-hub.sh academy-status
+========================================================================
+EOF
+        else
+            printf 'Existing Academy WireGuard registration preserved without minting a new enrollment key.\n'
+        fi
+    else
+        cat <<EOF
+Local Upstream Target:    http://$local_upstream
+Academy Secret File:      $academy_secret_file (0600, 32-byte hex)
+========================================================================
+Configure your co-located/LAN OSCAR Academy launcher to require the shared
+secret from $academy_secret_file via header X-Oscar-Academy-Secret and trust
+Hub-verified identity headers (X-Authentik-Username / X-Authentik-Groups).
+========================================================================
+EOF
+    fi
+}
+
+cmd_remove_academy() {
+    require_initialized
+    load_versions
+
+    local req_slug="" dry_run="false" quiet="false"
+    while (($# > 0)); do
+        case $1 in
+            --slug) req_slug=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]'); shift 2 ;;
+            --dry-run) dry_run="true"; shift ;;
+            --quiet|-q) quiet="true"; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "Unknown option for remove-academy: $1" ;;
+        esac
+    done
+
+    if [[ -n $req_slug ]] && ! valid_academy_slug "$req_slug"; then
+        fail "Invalid or reserved Academy slug '$req_slug'."
+    fi
+
+    local stored_slug="" stored_node="" stored_mode=""
+    if [[ -f $academy_file && ! -L $academy_file ]]; then
+        local stored_lines
+        stored_lines=$(python3 - "$academy_file" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        d = json.load(fh)
+    if isinstance(d, dict):
+        print(str(d.get("slug") or "").strip().lower())
+        print(str(d.get("nodeName") or "").strip().lower())
+        print(str(d.get("mode") or "").strip().lower())
+except Exception:
+    pass
+PY
+)
+        stored_slug=$(printf '%s\n' "$stored_lines" | sed -n '1p')
+        stored_node=$(printf '%s\n' "$stored_lines" | sed -n '2p')
+        stored_mode=$(printf '%s\n' "$stored_lines" | sed -n '3p')
+    fi
+
+    if [[ -n $req_slug && -n $stored_slug && $req_slug != "$stored_slug" ]]; then
+        fail "Configured OSCAR Academy slug is '$stored_slug', not '$req_slug'."
+    fi
+
+    local target_slug="${req_slug:-${stored_slug:-academy}}"
+    if [[ $stored_mode == "tunnel" && -n $stored_node ]]; then
+        if [[ $dry_run == true ]]; then
+            if [[ $quiet != true ]]; then
+                info "[dry-run] Would delete Headscale Academy node $stored_node (tag:oscar-academy) and remove Caddy route."
+            fi
+        else
+            delete_headscale_academy_nodes_by_hostname "$stored_node"
+        fi
+    fi
+
+    rm -f -- \
+        "$academy_file" \
+        "$caddy_sites_dir/$target_slug.caddy" \
+        "$caddy_site_secrets_dir/$target_slug.caddy" \
+        "$academy_secrets_dir/$target_slug.txt" \
+        "$tokens_dir/$target_slug.key"
+
+    render_authentik_blueprint
+    render_all_site_caddyfiles
+    render_portal_html
+    sync_console_runtime_files
+    if [[ $quiet == true ]]; then
+        reload_caddy_if_running "$dry_run" >/dev/null
+    else
+        reload_caddy_if_running "$dry_run"
+    fi
+    if [[ $dry_run != true ]]; then
+        publish_host_status
+    fi
+    if [[ $quiet != true ]]; then
+        info "Removed OSCAR Academy '$target_slug'."
+    fi
+}
+
+cmd_academy_status() {
+    require_initialized
+    load_versions
+
+    local json_out="false"
+    while (($# > 0)); do
+        case $1 in
+            --json) json_out="true"; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "Unknown option for academy-status: $1" ;;
+        esac
+    done
+
+    local nodes_raw="[]"
+    if [[ -f $academy_file && ! -L $academy_file ]]; then
+        if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+            if run_compose ps --status running --services 2>/dev/null | grep -Fxq headscale; then
+                nodes_raw=$(run_compose exec -T headscale headscale nodes list -o json 2>/dev/null || printf '[]')
+            fi
+        fi
+    fi
+
+    python3 - "$academy_file" "$console_data_dir/status.json" "$nodes_raw" "$json_out" <<'PY'
+import datetime as dt
+import json
+import pathlib
+import sys
+
+meta_path, status_path, nodes_raw, json_flag = sys.argv[1:5]
+as_json = json_flag == "true"
+
+meta_p = pathlib.Path(meta_path)
+if not meta_p.is_file() or meta_p.is_symlink():
+    if as_json:
+        print(json.dumps({"enabled": False}, indent=2))
+    else:
+        print("OSCAR Academy Status : disabled")
+        print("Configure with       : sudo ./oscar-hub.sh add-academy")
+    sys.exit(0)
+
+try:
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+except Exception:
+    meta = {}
+
+if not isinstance(meta, dict) or not meta.get("enabled"):
+    if as_json:
+        print(json.dumps({"enabled": False}, indent=2))
+    else:
+        print("OSCAR Academy Status : disabled")
+        print("Configure with       : sudo ./oscar-hub.sh add-academy")
+    sys.exit(0)
+
+slug = str(meta.get("slug") or "academy")
+display_name = str(meta.get("displayName") or "OSCAR Academy")
+mode = str(meta.get("mode") or "tunnel")
+node_name = str(meta.get("nodeName") or "oscar-academy") if mode == "tunnel" else ""
+local_upstream = str(meta.get("localUpstream") or "") if mode == "local-upstream" else ""
+url = str(meta.get("url") or "")
+maint_mode = bool(meta.get("maintenanceMode", False))
+maint_reason = str(meta.get("maintenanceReason") or "")
+
+peer_found = False
+peer_online = False
+peer_ip = ""
+peer_last_seen = ""
+
+if mode == "tunnel":
+    nodes = []
+    try:
+        parsed_live = json.loads(nodes_raw.strip() or "[]")
+        if isinstance(parsed_live, list) and parsed_live:
+            nodes = parsed_live
+    except Exception:
+        nodes = []
+    if not nodes:
+        st_p = pathlib.Path(status_path)
+        if st_p.is_file() and not st_p.is_symlink():
+            try:
+                st_data = json.loads(st_p.read_text(encoding="utf-8"))
+                wg = st_data.get("wireguardNodes")
+                if isinstance(wg, list):
+                    nodes = wg
+            except Exception:
+                pass
+    target = node_name.lower()
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        nm = str(n.get("name") or "").lower()
+        gn = str(n.get("given_name") or n.get("givenName") or "").lower()
+        if nm == target or gn == target:
+            peer_found = True
+            peer_online = bool(n.get("online", False))
+            ips = n.get("ip_addresses") or n.get("ipAddresses") or []
+            if isinstance(ips, list):
+                peer_ip = next((str(ip) for ip in ips if "." in str(ip)), "")
+            if not peer_ip:
+                peer_ip = str(n.get("ipv4") or "")
+            ls = n.get("last_seen") or n.get("lastSeen") or ""
+            if isinstance(ls, dict) and "seconds" in ls:
+                ls = dt.datetime.fromtimestamp(int(ls["seconds"]), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            peer_last_seen = str(ls)
+            break
+else:
+    peer_online = True
+
+result = {
+    "enabled": True,
+    "slug": slug,
+    "displayName": display_name,
+    "url": url,
+    "mode": mode,
+    "online": peer_online,
+    "nodeName": node_name,
+    "localUpstream": local_upstream,
+    "peerEnrolled": peer_found if mode == "tunnel" else None,
+    "wireguardIp": peer_ip,
+    "lastSeen": peer_last_seen,
+    "maintenanceMode": maint_mode,
+    "maintenanceReason": maint_reason,
+}
+
+if as_json:
+    print(json.dumps(result, indent=2))
+else:
+    print("OSCAR Academy Status : enabled")
+    print(f"Display Name         : {display_name}")
+    print(f"Academy URL          : {url}")
+    print(f"Slug                 : {slug}")
+    print(f"Upstream Mode        : {mode}")
+    if mode == "tunnel":
+        print(f"WireGuard Peer       : {node_name}.oscar.internal:18445")
+        if peer_found:
+            state_txt = "online" if peer_online else "offline"
+            extra = f" ({peer_ip})" if peer_ip else ""
+            print(f"Peer Status          : {state_txt}{extra}")
+        else:
+            print("Peer Status          : offline (not enrolled yet)")
+    else:
+        print(f"Local Upstream       : http://{local_upstream}")
+    if maint_mode:
+        print(f"Maintenance Mode     : ON ({maint_reason or 'default'})")
+    else:
+        print("Maintenance Mode     : off")
+PY
 }
 
 cmd_invite_user() {
@@ -2336,6 +3304,9 @@ cmd_apply_acl() {
         info "[dry-run] Would apply $headscale_cfg_dir/acl.hujson to Headscale."
         return 0
     fi
+    if grep -Fq '"tag:oscar-academy"' "$headscale_cfg_dir/acl.hujson" 2>/dev/null; then
+        ensure_headscale_user_id oscar-academy >/dev/null
+    fi
     run_compose exec -T headscale headscale policy set -f /etc/headscale/acl.hujson
     info "Applied Headscale ACL policy from $headscale_cfg_dir/acl.hujson."
 }
@@ -2361,6 +3332,15 @@ cmd_status() {
             "$slug" "$slug" "$hub_domain" "$slug" "$hub_domain"
     done
     [[ $found == true ]] || printf '  (none yet — run sudo ./oscar-hub.sh add-site <slug>)\n'
+
+    local ac_slug
+    ac_slug=$(get_configured_academy_slug)
+    if [[ -n $ac_slug ]]; then
+        printf 'OSCAR Academy     : enabled (https://%s.%s/ — run ./oscar-hub.sh academy-status for details)\n' \
+            "$ac_slug" "$hub_domain"
+    else
+        printf 'OSCAR Academy     : disabled\n'
+    fi
 
     if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
         printf '\nContainers:\n'
@@ -2526,7 +3506,7 @@ cmd_restore() {
     safe_extract_tar_archive "$extracted_dir/state.tar.gz" "$state_dir" state
 
     # Re-apply canonical permissions on restored directories & unprivileged tunnel state
-    chmod 0700 "$state_dir" "$secrets_dir" "$site_tunnel_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir" "$caddy_site_secrets_dir" 2>/dev/null || true
+    chmod 0700 "$state_dir" "$secrets_dir" "$site_tunnel_secrets_dir" "$academy_secrets_dir" "$tokens_dir" "$rendered_dir" "$sites_dir" "$ts_state_dir" "$caddy_site_secrets_dir" 2>/dev/null || true
     chmod 0755 "$headscale_cfg_dir" "$caddy_dir" "$caddy_sites_dir" "$portal_dir" 2>/dev/null || true
     chmod 0644 "$headscale_cfg_dir/config.yaml" "$headscale_cfg_dir/acl.hujson" 2>/dev/null || true
     if [[ $(id -u) -eq 0 ]]; then
@@ -2759,11 +3739,41 @@ cmd_maintenance() {
                 printf '  %-20s MAINTENANCE OFF  (%s)\n' "$slug" "$display"
             fi
         done
-        [[ $found == true ]] || printf '  (no matching sites found)\n'
+        if [[ -f $academy_file && ! -L $academy_file ]]; then
+            local ac_status_line
+            ac_status_line=$(python3 - "$academy_file" "$filter_slug" <<'PY'
+import json, sys
+meta_path, filter_slug = sys.argv[1:3]
+try:
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        d = json.load(fh)
+except Exception:
+    sys.exit(0)
+if not isinstance(d, dict) or not d.get("enabled"):
+    sys.exit(0)
+slug = str(d.get("slug") or "academy").strip().lower()
+if filter_slug and slug != filter_slug:
+    sys.exit(0)
+display = str(d.get("displayName") or "OSCAR Academy")
+if d.get("maintenanceMode"):
+    reason = str(d.get("maintenanceReason") or "default")
+    allow = ",".join(d.get("maintenanceAllowUsers") or []) or "authentik-Admins-only"
+    updated = str(d.get("maintenanceUpdatedAt") or "unknown")
+    print(f"  {slug:<20} MAINTENANCE ON   reason={reason} allowUsers={allow} updated={updated} ({display} [Academy])")
+else:
+    print(f"  {slug:<20} MAINTENANCE OFF  ({display} [Academy])")
+PY
+)
+            if [[ -n $ac_status_line ]]; then
+                found=true
+                printf '%s\n' "$ac_status_line"
+            fi
+        fi
+        [[ $found == true ]] || printf '  (no matching sites or Academy found)\n'
         return 0
     fi
 
-    [[ $mode == on || $mode == off ]] || fail "Usage: oscar-hub.sh maintenance on|off|status <site-slug> [--reason \"...\"] [--allow-users \"u1,u2\"] [--dry-run]"
+    [[ $mode == on || $mode == off ]] || fail "Usage: oscar-hub.sh maintenance on|off|status <slug> [--reason \"...\"] [--allow-users \"u1,u2\"] [--dry-run]"
 
     local site_slug="" reason="" allow_users="" dry_run="false"
     while (($# > 0)); do
@@ -2774,7 +3784,7 @@ cmd_maintenance() {
             -*) fail "Unknown option for maintenance: $1" ;;
             *)
                 if [[ -z $site_slug ]]; then
-                    site_slug=$1
+                    site_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
                     shift
                 else
                     fail "Unexpected argument for maintenance: $1"
@@ -2783,10 +3793,10 @@ cmd_maintenance() {
         esac
     done
 
-    [[ -n $site_slug ]] || fail "Site slug is required (e.g. ./oscar-hub.sh maintenance $mode north-gate)."
-    valid_slug "$site_slug" || fail "Invalid site slug '$site_slug'."
-    local site_env="$sites_dir/$site_slug.env"
-    [[ -f $site_env && ! -L $site_env ]] || fail "Site '$site_slug' is not registered on this Hub."
+    [[ -n $site_slug ]] || fail "Site or Academy slug is required (e.g. ./oscar-hub.sh maintenance $mode north-gate)."
+    if ! valid_slug "$site_slug" && ! valid_academy_slug "$site_slug"; then
+        fail "Invalid slug '$site_slug'."
+    fi
 
     reason=$(printf '%s' "$reason" | tr '\r\n' '  ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
     ((${#reason} <= 160)) || fail "Maintenance reason must be <= 160 characters."
@@ -2794,14 +3804,8 @@ cmd_maintenance() {
         fail "Invalid --allow-users list (use comma-separated usernames containing letters, digits, ., _, -)."
     fi
 
-    local display trusted key_expires_epoch now_utc new_mode="false"
-    display=$(read_kv "$site_env" SITE_DISPLAY_NAME)
-    trusted=$(read_kv "$site_env" WITH_TRUSTED_HEADERS)
-    key_expires_epoch=$(read_kv "$site_env" KEY_EXPIRES_EPOCH)
-    [[ -n $display ]] || display="OSCAR Site ($site_slug)"
-    [[ -n $trusted ]] || trusted="true"
+    local now_utc new_mode="false"
     now_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
     if [[ $mode == on ]]; then
         new_mode="true"
         [[ -n $reason ]] || reason="Down for scheduled maintenance / automated testing"
@@ -2810,6 +3814,63 @@ cmd_maintenance() {
         reason=""
         allow_users=""
     fi
+
+    local active_ac_slug
+    active_ac_slug=$(get_configured_academy_slug)
+    if [[ -n $active_ac_slug && $site_slug == "$active_ac_slug" && -f $academy_file && ! -L $academy_file ]]; then
+        local ac_display
+        ac_display=$(python3 - "$academy_file" "$new_mode" "$reason" "$allow_users" "$now_utc" <<'PY'
+import json, os, sys
+meta_path, mode_str, reason, allow_raw, now_utc = sys.argv[1:6]
+with open(meta_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+enabled = mode_str == "true"
+data["maintenanceMode"] = enabled
+data["maintenanceReason"] = reason if enabled else ""
+data["maintenanceAllowUsers"] = [u.strip() for u in allow_raw.split(",") if u.strip()] if enabled else []
+data["maintenanceUpdatedAt"] = now_utc
+data["updatedAt"] = now_utc
+tmp = f"{meta_path}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as of:
+        of.write(json.dumps(data, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, meta_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+print(str(data.get("displayName") or "OSCAR Academy"))
+PY
+)
+        render_academy_caddyfile
+        render_portal_html
+        sync_console_runtime_files
+        reload_caddy_if_running "$dry_run"
+        if [[ $dry_run != true ]]; then
+            publish_host_status
+        fi
+        if [[ $new_mode == true ]]; then
+            info "Maintenance / Testing Mode ENABLED for OSCAR Academy '$site_slug' ($ac_display). Non-Hub-Admins will see a 503 Maintenance page; Hub Admins bypass."
+        else
+            info "Maintenance / Testing Mode DISABLED for OSCAR Academy '$site_slug' ($ac_display). Normal user access restored."
+        fi
+        return 0
+    fi
+
+    valid_slug "$site_slug" || fail "Invalid site slug '$site_slug'."
+    local site_env="$sites_dir/$site_slug.env"
+    [[ -f $site_env && ! -L $site_env ]] || fail "Site '$site_slug' is not registered on this Hub."
+
+    local display trusted key_expires_epoch
+    display=$(read_kv "$site_env" SITE_DISPLAY_NAME)
+    trusted=$(read_kv "$site_env" WITH_TRUSTED_HEADERS)
+    key_expires_epoch=$(read_kv "$site_env" KEY_EXPIRES_EPOCH)
+    [[ -n $display ]] || display="OSCAR Site ($site_slug)"
+    [[ -n $trusted ]] || trusted="true"
 
     local tmp_env="$site_env.tmp.$$"
     {
@@ -2835,7 +3896,9 @@ cmd_maintenance() {
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
-    [[ $dry_run == true ]] || publish_host_status
+    if [[ $dry_run != true ]]; then
+        publish_host_status
+    fi
 
     if [[ $new_mode == true ]]; then
         info "Maintenance / Testing Mode ENABLED for '$site_slug' ($display). Non-Hub-Admins will see a 503 Testing/Maintenance page; Hub Admins bypass."
@@ -2851,6 +3914,9 @@ case $subcommand in
     init) cmd_init "$@" ;;
     add-site) cmd_add_site "$@" ;;
     remove-site) cmd_remove_site "$@" ;;
+    add-academy) cmd_add_academy "$@" ;;
+    remove-academy) cmd_remove_academy "$@" ;;
+    academy-status) cmd_academy_status "$@" ;;
     maintenance) cmd_maintenance "$@" ;;
     invite-user) cmd_invite_user "$@" ;;
     apply-acl) cmd_apply_acl "$@" ;;

@@ -263,6 +263,85 @@ function renderHeader() {
   el('viewer-stack-summary').hidden = me.isAdmin;
 }
 
+function renderAcademy() {
+  const region = el('academy-card-region');
+  if (!region) return;
+  clear(region);
+  const academy = state.overview?.academy;
+  if (!academy || !academy.enabled) {
+    region.hidden = true;
+    return;
+  }
+
+  const isAdmin = Boolean(state.overview?.me?.isAdmin);
+  const inMaintenance = Boolean(academy.maintenanceMode);
+  const rawDisplay = String(academy.displayName || 'OSCAR Academy').trim() || 'OSCAR Academy';
+  const titleText = rawDisplay.toLowerCase().includes('personal isolated sandbox')
+    ? rawDisplay
+    : `${rawDisplay} (Personal Isolated Sandbox)`;
+
+  const statusBadge = node('span', {
+    className: `badge ${inMaintenance ? 'badge-warn' : academy.online ? 'badge-ok' : 'badge-warn'}`,
+    text: inMaintenance
+      ? 'Down · Testing / Maintenance'
+      : academy.mode === 'local-upstream'
+        ? 'Online · Local Upstream'
+        : academy.online
+          ? `Online${academy.wireguardIp ? ` · ${academy.wireguardIp}` : ''}`
+          : 'Tunnel Offline',
+  });
+
+  const badges = [statusBadge, node('span', { className: 'badge badge-info', text: 'Zero-Click SSO' })];
+  if (isAdmin && academy.mode === 'tunnel') {
+    badges.push(node('span', { className: 'badge badge-neutral', text: 'WireGuard Tunnel' }));
+  }
+
+  const contentItems = [
+    node('p', {
+      className: 'muted',
+      text: 'Launch your own private, collision-free OSCAR training sandbox with guided labs and zero impact on operational lanes.',
+    }),
+    node('div', { className: 'site-meta', text: academy.hostname || academy.url || '' }),
+  ];
+  if (inMaintenance) {
+    contentItems.push(
+      node('div', {
+        className: 'site-meta',
+        text: `Maintenance notice: ${academy.maintenanceReason || 'Down for scheduled maintenance / automated testing'}`,
+      })
+    );
+  }
+
+  const footerActions =
+    inMaintenance && !isAdmin
+      ? [
+          node('button', {
+            className: 'btn btn-secondary btn-sm',
+            text: 'Down for Testing / Maintenance',
+            attrs: { type: 'button', disabled: 'disabled' },
+          }),
+        ]
+      : [
+          node('a', {
+            className: 'btn btn-sandbox btn-sm',
+            text: inMaintenance ? 'Launch OSCAR Academy (Admin Bypass)' : 'Launch OSCAR Academy',
+            attrs: { href: academy.url || '#' },
+          }),
+        ];
+
+  region.appendChild(
+    node('article', { className: 'card academy-card' }, [
+      node('header', { className: 'academy-card-head' }, [
+        node('h3', { text: titleText }),
+        node('div', { className: 'academy-card-badges' }, badges),
+      ]),
+      node('div', { className: 'academy-card-content' }, contentItems),
+      node('footer', { className: 'academy-card-actions' }, footerActions),
+    ])
+  );
+  region.hidden = false;
+}
+
 function renderSites() {
   const grid = el('sites-grid');
   clear(grid);
@@ -806,6 +885,7 @@ async function loadOverview() {
   try {
     state.overview = await api('GET', '/api/hub/overview');
     renderHeader();
+    renderAcademy();
     renderSites();
     renderViewerVersions();
     const initialHash = window.location.hash.replace(/^#/, '').toLowerCase();
@@ -1175,6 +1255,9 @@ function wireEvents() {
       const perSite = secrets.siteTunnelSecrets || {};
       for (const [slug, val] of Object.entries(perSite)) {
         entries.push([`Per-Site Tunnel Secret (${slug})`, val]);
+      }
+      if (secrets.academySecret) {
+        entries.push(['OSCAR Academy Shared Secret', secrets.academySecret]);
       }
       entries.push(['OIDC Client Secret', secrets.oidcClientSecret]);
       for (const [label, value] of entries) {
