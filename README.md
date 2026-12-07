@@ -1,5 +1,8 @@
 # OSCAR Federation Hub
 
+> [!IMPORTANT]
+> **Active Development Notice:** This repository is part of [ORNL/oscar](https://github.com/ORNL/oscar), an open-source research and development project from Oak Ridge National Laboratory (ORNL) that is **still under active development**. Features, APIs, workflows, and configuration defaults may evolve between releases; please evaluate releases in a non-operational test environment before field use and report issues via [ORNL/oscar Issues](https://github.com/ORNL/oscar/issues).
+
 Turnkey, self-hosted **Zero-Trust Network Access (ZTNA)** and **Centralized SSO / Passkey User Management** stack built entirely with **Docker Compose** for federated [ORNL/oscar](https://github.com/ORNL/oscar) (`4.0.0+`) deployments.
 
 Designed for non-IT administrators and periodic security patching, `oscar-federation-hub` replaces heavy Kubernetes/custom-gateway control planes with three widely audited, battle-tested open-source components managed by a single script (`oscar-hub.sh`):
