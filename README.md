@@ -123,6 +123,23 @@ sudo ./oscar-hub.sh remove-academy
 
 When Academy is enabled, an **OSCAR Academy (Personal Isolated Sandbox)** launch card appears automatically on the Hub Control Center and landing portal; when unconfigured, it remains completely hidden. The `academy` slug is reserved so operational `add-site` registrations cannot collide with `academy.<hub-domain>`.
 
+### Opt-In OSCAR-MIKE Phone Detector Ingest (`mobile-ingest`)
+
+Field phones running **OSCAR-MIKE** can push live readings and alarm N42 spectra through the Hub's public HTTPS endpoint (`https://<site>.<hub-domain>`) without joining any VPN/WireGuard mesh or opening inbound facility firewall ports. This route is **disabled by default** on every site and enabled explicitly per site:
+
+```bash
+# Enable narrow L7 ingest route ONLY for GET/POST /sensorhub/buckets/mobile/<lane>[/live|/event[/<id>]]
+sudo ./oscar-hub.sh mobile-ingest on north-gate
+
+# Inspect status across all registered sites (or one site)
+sudo ./oscar-hub.sh mobile-ingest status
+
+# Disable immediately (zero-downtime Caddy reload)
+sudo ./oscar-hub.sh mobile-ingest off north-gate
+```
+
+When enabled for a site, Caddy enforces strict Layer-7 path matching (`GET`/`POST` on `/sensorhub/buckets/mobile/<lane>` only), strips `X-Authentik-*`, `X-Oscar-Tunnel-Secret`, and `X-Hub-Internal-Secret` so phones can never spoof Trusted Tunnel SSO, respects Hub Maintenance Mode (`503`), and leaves every other site path (`/`, `/login`, `/admin`, `/sensorhub/api/*`, other buckets) locked behind Authentik Zero-Trust Forward-Auth.
+
 ---
 
 ## Day-2 Administration (Browser UI & CLI) & Breaking-Change Protection

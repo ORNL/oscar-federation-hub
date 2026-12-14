@@ -815,7 +815,46 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-academy --d
 assert_not_contains "$state_a/portal/index.html" "OSCAR Academy (Personal Isolated Sandbox)"
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-status | grep -Fq 'OSCAR Academy Status : disabled'
 
-printf '10. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
+printf '10. Verifying opt-in per-site OSCAR-MIKE @mobile_ingest L7 route isolation...\n'
+# Default sites must NOT expose @mobile_ingest
+assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest"
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest status north-gate | grep -Fq 'MOBILE INGEST OFF'
+
+# Enabling mobile-ingest adds strict L7 regex route, strips SSO/tunnel headers, and survives maintenance toggles
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest on north-gate --dry-run >/dev/null
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest status north-gate | grep -Fq 'MOBILE INGEST ON'
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest {"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "path_regexp mobile_path ^/sensorhub/buckets/mobile/"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "header_up -X-Authentik-*"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "header_up -X-Oscar-Tunnel-Secret"
+
+# Maintenance toggle preserves MOBILE_INGEST_ENABLED and guards @mobile_ingest with 503 JSON
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance on north-gate --reason "Drill" --dry-run >/dev/null
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest {"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" '"status": "maintenance"'
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    caddy_tag=$(awk -F= '/^CADDY_IMAGE_TAG=/{print $2}' "$repo_root/versions.env")
+    if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
+        docker run --rm \
+            -e HUB_DOMAIN=hub.example.test \
+            -e ACME_EMAIL=admin@hub.example.test \
+            -e HUB_CONSOLE_INTERNAL_SECRET=test-console-secret-placeholder \
+            -v "$state_a/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$state_a/caddy/sites:/etc/caddy/sites:ro" \
+            -v "$state_a/caddy/site-secrets:/etc/caddy/site-secrets:ro" \
+            "docker.io/library/caddy:${caddy_tag}" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+    fi
+fi
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance off north-gate --dry-run >/dev/null
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest {"
+
+# Disabling mobile-ingest cleanly removes @mobile_ingest
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest off north-gate --dry-run >/dev/null
+assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest"
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest status north-gate | grep -Fq 'MOBILE INGEST OFF'
+
+printf '11. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
 python3 -m unittest discover -s "$repo_root/tests" -p 'test_*.py' -v
 
 printf 'PASS: All oscar-federation-hub contract and security tests succeeded.\n'
