@@ -3502,6 +3502,14 @@ cmd_restore() {
         run_compose stop hub-console caddy authentik-worker authentik-server headscale hub-tailscale >/dev/null 2>&1 || true
     fi
 
+    info "Purging post-backup site definitions and route secrets before state extraction..."
+    local purge_dir
+    for purge_dir in "$sites_dir" "$caddy_sites_dir" "$site_tunnel_secrets_dir" "$caddy_site_secrets_dir" "$academy_secrets_dir"; do
+        if [[ -d $purge_dir && ! -L $purge_dir ]]; then
+            find "$purge_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        fi
+    done
+
     info "Restoring Hub state directory (O_NOFOLLOW extraction; excluding container-writable console/data & backups)..."
     safe_extract_tar_archive "$extracted_dir/state.tar.gz" "$state_dir" state
 
@@ -3527,8 +3535,10 @@ cmd_restore() {
     fi
 
     if [[ -f "$extracted_dir/authentik.sql" ]] && command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
-        info "Restoring Authentik PostgreSQL database..."
+        info "Restoring Authentik PostgreSQL database (resetting public schema before replay)..."
         run_compose up --detach --wait authentik-postgres
+        run_compose exec -T authentik-postgres psql -v ON_ERROR_STOP=1 -U authentik -d authentik \
+            -c 'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public AUTHORIZATION authentik;' >/dev/null
         run_compose exec -T authentik-postgres psql -v ON_ERROR_STOP=1 -U authentik -d authentik <"$extracted_dir/authentik.sql" >/dev/null
     fi
 
