@@ -21,6 +21,7 @@ __SITE_SLUG__.__HUB_DOMAIN__ {
 		path /sensorhub/api/* /sensorhub/mqtt /sensorhub/sos /sensorhub/sps
 		header_regexp fed_auth Authorization ^Bearer[[:space:]]+oscar_fed_[A-Za-z0-9_-]{16,256}$
 	}
+__MOBILE_INGEST_MATCHER_BLOCK__
 __MAINTENANCE_MATCHERS_BLOCK__
 
 	route {
@@ -70,6 +71,7 @@ __MAINTENANCE_FEDERATION_GUARD__
 			}
 		}
 
+__MOBILE_INGEST_HANDLER_BLOCK__
 		# All human browser & OSCAR Viewer traffic: enforce Authentik Zero-Trust Forward-Auth.
 		# Cross-subdomain credentialed CORS is strictly stripped so sibling sites/sandboxes
 		# cannot make credentialed cross-origin requests across Hub subdomains.

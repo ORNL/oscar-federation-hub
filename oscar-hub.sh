@@ -727,7 +727,7 @@ PY
 
 render_site_caddyfile() {
     local site_slug=$1 display_name=$2 with_trusted_headers=${3:-true}
-    local maint_mode=${4:-} maint_reason=${5:-} maint_allow=${6:-}
+    local maint_mode=${4:-} maint_reason=${5:-} maint_allow=${6:-} mobile_ingest=${7:-}
     local hub_domain secret_header_line="" per_site_secret_file="$site_tunnel_secrets_dir/$site_slug.txt"
     local site_env="$sites_dir/$site_slug.env"
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
@@ -739,7 +739,11 @@ render_site_caddyfile() {
         maint_reason=$(read_kv "$site_env" MAINTENANCE_REASON)
         maint_allow=$(read_kv "$site_env" MAINTENANCE_ALLOW_USERS)
     fi
+    if [[ -z $mobile_ingest && -f $site_env && ! -L $site_env ]]; then
+        mobile_ingest=$(read_kv "$site_env" MOBILE_INGEST_ENABLED)
+    fi
     [[ $maint_mode == true ]] || maint_mode="false"
+    [[ $mobile_ingest == true ]] || mobile_ingest="false"
     [[ -n $maint_reason ]] || maint_reason="Down for scheduled maintenance / automated testing"
 
     if [[ $with_trusted_headers == true ]]; then
@@ -787,7 +791,8 @@ PY
         "$maint_mode" \
         "$maint_reason" \
         "$maint_allow" \
-        "$active_academy_slug" <<'PY'
+        "$active_academy_slug" \
+        "$mobile_ingest" <<'PY'
 import html
 import json
 import os
@@ -805,7 +810,8 @@ import sys
     maint_reason,
     maint_allow,
     academy_slug,
-) = sys.argv[1:11]
+    mobile_ingest,
+) = sys.argv[1:12]
 
 with open(tmpl_path, "r", encoding="utf-8") as fh:
     raw_tmpl = fh.read()
@@ -940,11 +946,54 @@ if maint_mode == "true":
         '\t\theader X-Oscar-Maintenance-Bypass "1"'
     )
 
+mobile_ingest_matcher = ""
+mobile_ingest_handler = ""
+if mobile_ingest == "true":
+    mobile_ingest_matcher = (
+        "\t@mobile_ingest {\n"
+        "\t\tmethod GET POST\n"
+        "\t\tpath_regexp mobile_path ^/sensorhub/buckets/mobile/[A-Za-z0-9][A-Za-z0-9._-]{0,63}(/(live|event(/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?))?$\n"
+        "\t}"
+    )
+    maint_mobile_line = f"{maint_fed_guard}\n" if maint_fed_guard else ""
+    mobile_ingest_handler = (
+        "\t\t# Opt-in OSCAR-MIKE phone detector ingest (/sensorhub/buckets/mobile/<lane>).\n"
+        "\t\t# Explicitly strips Trusted Tunnel SSO headers so only OSCAR's mobile-ingest\n"
+        "\t\t# Basic / OSCAR_SESSION credentials and lane allowedUsers authorize requests.\n"
+        "\t\t# All other paths stay locked behind Authentik Zero-Trust Forward-Auth.\n"
+        "\t\thandle @mobile_ingest {\n"
+        f"{maint_mobile_line}"
+        f"\t\t\treverse_proxy https://oscar-{slug}.oscar.internal:443 {{\n"
+        "\t\t\t\tflush_interval -1\n"
+        "\t\t\t\theader_up Host {http.request.host}\n"
+        "\t\t\t\theader_up X-Forwarded-Proto https\n"
+        "\t\t\t\theader_up -X-Authentik-*\n"
+        "\t\t\t\theader_up -X-Oscar-Tunnel-Secret\n"
+        "\t\t\t\theader_up -X-Hub-Internal-Secret\n"
+        "\t\t\t\theader_down -Access-Control-Allow-Origin\n"
+        "\t\t\t\theader_down -Access-Control-Allow-Credentials\n"
+        "\t\t\t\ttransport http {\n"
+        "\t\t\t\t\tnetwork_proxy url socks5://hub-tailscale:1055\n"
+        "\t\t\t\t\ttls_insecure_skip_verify\n"
+        "\t\t\t\t\tdial_timeout 10s\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}"
+    )
+
 out_lines = []
 for line in lines:
     if line == "__TRUSTED_SECRET_HEADER_LINE__":
         if secret_line:
             out_lines.append(secret_line)
+        continue
+    if line == "__MOBILE_INGEST_MATCHER_BLOCK__":
+        if mobile_ingest_matcher:
+            out_lines.append(mobile_ingest_matcher)
+        continue
+    if line == "__MOBILE_INGEST_HANDLER_BLOCK__":
+        if mobile_ingest_handler:
+            out_lines.append(mobile_ingest_handler)
         continue
     if line == "__MAINTENANCE_MATCHERS_BLOCK__":
         if maint_matchers:
@@ -1221,10 +1270,11 @@ render_all_site_caddyfiles() {
         m_mode=$(read_kv "$site_file" MAINTENANCE_MODE)
         m_reason=$(read_kv "$site_file" MAINTENANCE_REASON)
         m_allow=$(read_kv "$site_file" MAINTENANCE_ALLOW_USERS)
+        m_mobile=$(read_kv "$site_file" MOBILE_INGEST_ENABLED)
         if [[ -z $slug ]] || ! valid_slug "$slug"; then
             continue
         fi
-        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "${m_mode:-false}" "$m_reason" "$m_allow"
+        render_site_caddyfile "$slug" "${display:-OSCAR Site ($slug)}" "${trusted:-true}" "${m_mode:-false}" "$m_reason" "$m_allow" "${m_mobile:-false}"
     done
     if [[ -f $academy_file && ! -L $academy_file ]]; then
         render_academy_caddyfile
@@ -1647,6 +1697,8 @@ Commands:
                      --expire-in <duration>          Enrollment key lifetime (default: 24h; e.g. 12h, 24h, 7d)
                      --with-trusted-headers          Enable zero-click Authentik header SSO (default: ON)
                      --no-trusted-headers            Disable tunnel shared-secret header injection (OIDC only)
+                     --mobile-ingest                 Enable opt-in L7 route for OSCAR-MIKE phone uploads (default: OFF)
+                     --no-mobile-ingest              Disable opt-in L7 route for OSCAR-MIKE phone uploads
                      --rotate-tunnel-secret          Rotate this site's dedicated per-site tunnel shared secret
                      --no-mint-key                   Update Caddy route in place without minting a new WireGuard key
                      --dry-run                       Render configs without invoking Docker/Headscale
@@ -2429,7 +2481,7 @@ cmd_add_site() {
     load_versions
 
     local site_slug="" display_name="" with_trusted_headers="true" no_mint_key="false" expire_in="24h" dry_run="false"
-    local rotate_tunnel_secret="false"
+    local rotate_tunnel_secret="false" mobile_ingest_opt=""
     if (($# > 0)) && [[ $1 != --* ]]; then
         site_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
         shift
@@ -2439,6 +2491,8 @@ cmd_add_site() {
             --display-name) display_name=${2:-}; shift 2 ;;
             --with-trusted-headers) with_trusted_headers="true"; shift ;;
             --no-trusted-headers) with_trusted_headers="false"; shift ;;
+            --mobile-ingest) mobile_ingest_opt="true"; shift ;;
+            --no-mobile-ingest) mobile_ingest_opt="false"; shift ;;
             --rotate-tunnel-secret) rotate_tunnel_secret="true"; shift ;;
             --no-mint-key|--no-mint-token|--no-key) no_mint_key="true"; shift ;;
             --expire-in) expire_in=${2:-}; shift 2 ;;
@@ -2478,13 +2532,16 @@ cmd_add_site() {
         ensure_secret_file "$per_site_secret_file" 24 >/dev/null
     fi
 
-    local key_expires_epoch="" prev_maint_mode="" prev_maint_reason="" prev_maint_allow="" prev_maint_updated=""
+    local key_expires_epoch="" prev_maint_mode="" prev_maint_reason="" prev_maint_allow="" prev_maint_updated="" prev_mobile_ingest=""
     if [[ -f $existing_env && ! -L $existing_env ]]; then
         prev_maint_mode=$(read_kv "$existing_env" MAINTENANCE_MODE)
         prev_maint_reason=$(read_kv "$existing_env" MAINTENANCE_REASON)
         prev_maint_allow=$(read_kv "$existing_env" MAINTENANCE_ALLOW_USERS)
         prev_maint_updated=$(read_kv "$existing_env" MAINTENANCE_UPDATED_AT)
+        prev_mobile_ingest=$(read_kv "$existing_env" MOBILE_INGEST_ENABLED)
     fi
+    local effective_mobile_ingest="${mobile_ingest_opt:-${prev_mobile_ingest:-false}}"
+    [[ $effective_mobile_ingest == true ]] || effective_mobile_ingest="false"
     if [[ $no_mint_key != true ]]; then
         local exp_secs
         exp_secs=$(hs_expiration_to_seconds "$expire_in")
@@ -2499,6 +2556,7 @@ cmd_add_site() {
         printf 'WITH_TRUSTED_HEADERS=%s\n' "$with_trusted_headers"
         printf 'TUNNEL_SECRET_SCOPE=per-site\n'
         printf 'KEY_EXPIRES_EPOCH=%s\n' "$key_expires_epoch"
+        printf 'MOBILE_INGEST_ENABLED=%s\n' "$effective_mobile_ingest"
         if [[ $prev_maint_mode == true ]]; then
             printf 'MAINTENANCE_MODE=true\n'
             printf 'MAINTENANCE_REASON=%s\n' "$prev_maint_reason"
@@ -2508,7 +2566,7 @@ cmd_add_site() {
     } >"$existing_env"
     chmod 0600 "$existing_env"
 
-    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers" "${prev_maint_mode:-false}" "$prev_maint_reason" "$prev_maint_allow"
+    render_site_caddyfile "$site_slug" "$display_name" "$with_trusted_headers" "${prev_maint_mode:-false}" "$prev_maint_reason" "$prev_maint_allow" "$effective_mobile_ingest"
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
@@ -3875,12 +3933,14 @@ PY
     local site_env="$sites_dir/$site_slug.env"
     [[ -f $site_env && ! -L $site_env ]] || fail "Site '$site_slug' is not registered on this Hub."
 
-    local display trusted key_expires_epoch
+    local display trusted key_expires_epoch mobile_ingest
     display=$(read_kv "$site_env" SITE_DISPLAY_NAME)
     trusted=$(read_kv "$site_env" WITH_TRUSTED_HEADERS)
     key_expires_epoch=$(read_kv "$site_env" KEY_EXPIRES_EPOCH)
+    mobile_ingest=$(read_kv "$site_env" MOBILE_INGEST_ENABLED)
     [[ -n $display ]] || display="OSCAR Site ($site_slug)"
     [[ -n $trusted ]] || trusted="true"
+    [[ $mobile_ingest == true ]] || mobile_ingest="false"
 
     local tmp_env="$site_env.tmp.$$"
     {
@@ -3889,6 +3949,7 @@ PY
         printf 'WITH_TRUSTED_HEADERS=%s\n' "$trusted"
         printf 'TUNNEL_SECRET_SCOPE=per-site\n'
         [[ -n $key_expires_epoch ]] && printf 'KEY_EXPIRES_EPOCH=%s\n' "$key_expires_epoch"
+        printf 'MOBILE_INGEST_ENABLED=%s\n' "$mobile_ingest"
         if [[ $new_mode == true ]]; then
             printf 'MAINTENANCE_MODE=true\n'
             printf 'MAINTENANCE_REASON=%s\n' "$reason"
@@ -3902,7 +3963,7 @@ PY
     chmod 0600 "$tmp_env"
     mv -f "$tmp_env" "$site_env"
 
-    render_site_caddyfile "$site_slug" "$display" "$trusted" "$new_mode" "$reason" "$allow_users"
+    render_site_caddyfile "$site_slug" "$display" "$trusted" "$new_mode" "$reason" "$allow_users" "$mobile_ingest"
     render_portal_html
     sync_console_runtime_files
     reload_caddy_if_running "$dry_run"
@@ -3917,6 +3978,104 @@ PY
     fi
 }
 
+cmd_mobile_ingest() {
+    require_initialized
+    local action=${1:-status}
+    (($# > 0)) && shift || true
+
+    if [[ $action == status ]]; then
+        local filter_slug=""
+        if (($# > 0)) && [[ $1 != --* ]]; then
+            filter_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+        fi
+        local found=false site_file slug display enabled
+        for site_file in "$sites_dir"/*.env; do
+            [[ -f $site_file && ! -L $site_file ]] || continue
+            slug=$(read_kv "$site_file" SITE_SLUG)
+            [[ -n $slug ]] || continue
+            if [[ -n $filter_slug && $slug != "$filter_slug" ]]; then
+                continue
+            fi
+            found=true
+            display=$(read_kv "$site_file" SITE_DISPLAY_NAME)
+            enabled=$(read_kv "$site_file" MOBILE_INGEST_ENABLED)
+            if [[ $enabled == true ]]; then
+                printf '  %-20s MOBILE INGEST ON   (%s)\n' "$slug" "${display:-$slug}"
+            else
+                printf '  %-20s MOBILE INGEST OFF  (%s)\n' "$slug" "${display:-$slug}"
+            fi
+        done
+        [[ $found == true ]] || printf '  (no matching sites found)\n'
+        return 0
+    fi
+
+    [[ $action == on || $action == off ]] || fail "Usage: oscar-hub.sh mobile-ingest on|off|status [<site-slug>] [--dry-run]"
+
+    local site_slug="" dry_run="false"
+    while (($# > 0)); do
+        case "$1" in
+            --dry-run) dry_run="true"; shift ;;
+            --*) fail "Unknown option for mobile-ingest: $1" ;;
+            *)
+                [[ -z $site_slug ]] || fail "Unexpected extra argument for mobile-ingest: $1"
+                site_slug=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+                shift
+                ;;
+        esac
+    done
+    [[ -n $site_slug ]] || fail "Site slug is required (e.g. ./oscar-hub.sh mobile-ingest on north-gate)."
+    valid_slug "$site_slug" || fail "Invalid site slug '$site_slug'."
+
+    local site_env="$sites_dir/$site_slug.env"
+    [[ -f $site_env && ! -L $site_env ]] || fail "Site '$site_slug' is not registered on this Hub."
+
+    local new_enabled="false"
+    [[ $action == on ]] && new_enabled="true"
+
+    local display trusted key_expires_epoch m_mode m_reason m_allow m_updated
+    display=$(read_kv "$site_env" SITE_DISPLAY_NAME)
+    trusted=$(read_kv "$site_env" WITH_TRUSTED_HEADERS)
+    key_expires_epoch=$(read_kv "$site_env" KEY_EXPIRES_EPOCH)
+    m_mode=$(read_kv "$site_env" MAINTENANCE_MODE)
+    m_reason=$(read_kv "$site_env" MAINTENANCE_REASON)
+    m_allow=$(read_kv "$site_env" MAINTENANCE_ALLOW_USERS)
+    m_updated=$(read_kv "$site_env" MAINTENANCE_UPDATED_AT)
+    [[ -n $display ]] || display="OSCAR Site ($site_slug)"
+    [[ -n $trusted ]] || trusted="true"
+    [[ $m_mode == true ]] || m_mode="false"
+
+    local tmp_env="$site_env.tmp.$$"
+    {
+        printf 'SITE_SLUG=%s\n' "$site_slug"
+        printf 'SITE_DISPLAY_NAME=%s\n' "$display"
+        printf 'WITH_TRUSTED_HEADERS=%s\n' "$trusted"
+        printf 'TUNNEL_SECRET_SCOPE=per-site\n'
+        [[ -n $key_expires_epoch ]] && printf 'KEY_EXPIRES_EPOCH=%s\n' "$key_expires_epoch"
+        printf 'MOBILE_INGEST_ENABLED=%s\n' "$new_enabled"
+        if [[ $m_mode == true ]]; then
+            printf 'MAINTENANCE_MODE=true\n'
+            printf 'MAINTENANCE_REASON=%s\n' "$m_reason"
+            printf 'MAINTENANCE_ALLOW_USERS=%s\n' "$m_allow"
+            [[ -n $m_updated ]] && printf 'MAINTENANCE_UPDATED_AT=%s\n' "$m_updated"
+        elif [[ -n $m_updated ]]; then
+            printf 'MAINTENANCE_MODE=false\n'
+            printf 'MAINTENANCE_UPDATED_AT=%s\n' "$m_updated"
+        fi
+    } >"$tmp_env"
+    chmod 0600 "$tmp_env"
+    mv -f "$tmp_env" "$site_env"
+
+    render_site_caddyfile "$site_slug" "$display" "$trusted" "$m_mode" "$m_reason" "$m_allow" "$new_enabled"
+    sync_console_runtime_files
+    reload_caddy_if_running "$dry_run"
+
+    if [[ $new_enabled == true ]]; then
+        info "OSCAR-MIKE mobile ingest route ENABLED for '$site_slug' ($display). Only GET/POST /sensorhub/buckets/mobile/<lane>[/live|/event[/<id>]] bypasses Authentik forward-auth (SSO headers stripped); all other routes stay Authentik-protected."
+    else
+        info "OSCAR-MIKE mobile ingest route DISABLED for '$site_slug' ($display)."
+    fi
+}
+
 subcommand=${1:-}
 (($# > 0)) && shift || true
 case $subcommand in
@@ -3928,6 +4087,7 @@ case $subcommand in
     remove-academy) cmd_remove_academy "$@" ;;
     academy-status) cmd_academy_status "$@" ;;
     maintenance) cmd_maintenance "$@" ;;
+    mobile-ingest) cmd_mobile_ingest "$@" ;;
     invite-user) cmd_invite_user "$@" ;;
     apply-acl) cmd_apply_acl "$@" ;;
     status) cmd_status "$@" ;;
