@@ -150,7 +150,7 @@ After Step 1 (`init`), Hub Administrators signed in with an `authentik Admins` a
 
 - **Sites & Tunnels (`#sites`):** View live WireGuard online/offline status, click **+ Add OSCAR Site** to create a route and copy/download the single-use setup key + Linux/Windows command, rotate site keys, remove decommissioned sites, and reveal/copy Zero-Click SSO setup values (`X-Authentik-Username`, `X-Authentik-Groups`, shared secret).
 - **Users & Invites (`#users`):** Click **+ Invite User / Tester** to create/update an Authentik account, pick their OSCAR role (`Operator`, `Viewer`, `Administrator`), and immediately copy or open a ready-to-send **2-step Passkey + Video Guide #34 onboarding email**; see Passkey enrollment status; mint fresh 72-hour Passkey links; change roles; or **Suspend** (instantly terminating active Authentik sessions and blocking access at Caddy).
-- **Updates & Backups (`#updates`):** Inspect live 6-container health and RAM/disk footprint, run **Check for Updates**, apply tested ORNL Hub updates with live progress, download atomic `.tar.gz` backups, or run one-click backup restore.
+- **Updates & Backups (`#updates`):** Inspect live 7-container health and RAM/disk footprint, run **Check for Updates**, apply tested ORNL Hub updates with live progress, download atomic `.tar.gz` backups, or run one-click backup restore.
 
 ### Breaking-Change Safety Guard on Hub Updates
 
