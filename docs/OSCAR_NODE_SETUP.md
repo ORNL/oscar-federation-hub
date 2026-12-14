@@ -104,6 +104,24 @@ Caddy automatically allows scoped cross-site CORS within `*.<hub-domain>` and ro
 
 ---
 
+### Optional: OSCAR-MIKE Phone Detector Mobile Ingest Route (`--enable-mobile-ingest`)
+
+Android phones running the **OSCAR-MIKE** app authenticate with HTTP Basic against a dedicated OSCAR `mobile-ingest` account (created in `/users`, upload-only, zero browser UI access) and post readings to `https://<site>.<hub-domain>/sensorhub/buckets/mobile/<lane>`.
+
+By default, every site route keeps all paths behind Authentik Forward-Auth. To allow OSCAR-MIKE phones to upload directly over the Hub without joining the WireGuard mesh, opt in explicitly per site:
+
+```bash
+# Enable at site creation
+sudo ./oscar-hub.sh add-site north-gate --display-name "North Gate Portal" --enable-mobile-ingest
+
+# Or toggle on an existing site
+sudo ./oscar-hub.sh set-site-mobile-ingest north-gate on
+```
+
+When enabled, Caddy restricts bypass traffic strictly to `GET`/`POST` on `/sensorhub/buckets/mobile/<lane>`, strips `X-Authentik-*`, `X-Oscar-Tunnel-Secret`, and `X-Hub-Internal-Secret`, respects Maintenance Mode (`503`), and keeps every other path (`/`, `/login`, `/admin`, `/users`, `/sensorhub/api/*`) protected by Authentik Zero-Trust Forward-Auth.
+
+---
+
 ## 4. Onboarding Users with 1-Tap Passkeys & Training Video Guide #34
 
 The bundled Blueprint (`blueprints/oscar-federation.yaml.tmpl`) pre-wires two Passkey flows automatically:
