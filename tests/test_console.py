@@ -1106,6 +1106,23 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         _, ov_sym, _ = self._req("GET", "/api/hub/overview")
         self.assertNotIn("academy", ov_sym)
 
+    def test_caddy_templates_reassert_identity_headers_and_strip_sandbox_tunnel_secret(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        caddyfile = (repo_root / "templates" / "Caddyfile.tmpl").read_text(encoding="utf-8")
+        site_tmpl = (repo_root / "templates" / "caddy-site.caddy.tmpl").read_text(encoding="utf-8")
+
+        self.assertIn("header_up X-Authentik-Username {http.request.header.X-Authentik-Username}", caddyfile)
+        self.assertIn("header_up X-Authentik-Groups {http.request.header.X-Authentik-Groups}", caddyfile)
+        self.assertIn("header_up X-Authentik-Username {http.request.header.X-Authentik-Username}", site_tmpl)
+        self.assertIn("header_up X-Authentik-Groups {http.request.header.X-Authentik-Groups}", site_tmpl)
+
+        sandbox_split = site_tmpl.split("\n__SITE_SLUG__-sandbox.__HUB_DOMAIN__ {", 1)
+        self.assertEqual(len(sandbox_split), 2)
+        sandbox_block = sandbox_split[1]
+        self.assertNotIn("__TRUSTED_SECRET_HEADER_LINE__", sandbox_block)
+        self.assertIn("header_up -X-Oscar-Tunnel-Secret", sandbox_block)
+        self.assertIn("header_up -X-Hub-Internal-Secret", sandbox_block)
+
 
 if __name__ == "__main__":
     unittest.main()
