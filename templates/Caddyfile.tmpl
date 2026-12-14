@@ -92,6 +92,8 @@ __HUB_DOMAIN__ {
 		reverse_proxy http://hub-console:8090 {
 			header_up Host {http.request.host}
 			header_up X-Forwarded-Proto https
+			header_up X-Authentik-Username {http.request.header.X-Authentik-Username}
+			header_up X-Authentik-Groups {http.request.header.X-Authentik-Groups}
 			header_up X-Hub-Internal-Secret "{$HUB_CONSOLE_INTERNAL_SECRET}"
 		}
 	}
