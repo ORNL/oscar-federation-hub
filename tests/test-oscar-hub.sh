@@ -419,9 +419,33 @@ if tar -tzf "$dec_dir/state.tar.gz" | grep -Eq '^\./(console|backups)(/|$)'; the
     exit 1
 fi
 
+# Plant post-backup ghost site files and verify restore purges them before extracting state
+printf 'SITE_SLUG=ghost-site\n' >"$state_a/sites/ghost-site.env"
+printf 'ghost-site.example {}\n' >"$state_a/caddy/sites/ghost-site.caddy"
+mkdir -p "$state_a/secrets/site-tunnel-secrets" "$state_a/secrets/academy-secrets" "$state_a/caddy/site-secrets"
+printf 'deadbeef\n' >"$state_a/secrets/site-tunnel-secrets/ghost-site.txt"
+printf 'deadbeef\n' >"$state_a/secrets/academy-secrets/ghost-academy.txt"
+printf 'deadbeef\n' >"$state_a/caddy/site-secrets/ghost-site.secret"
+
 # Verify encrypted restore round-trip works cleanly (offline without docker restart)
 OSCAR_HUB_STATE_DIR="$state_a" OSCAR_HUB_RESTORE_SKIP_DOCKER=1 \
     bash "$repo_root/oscar-hub.sh" restore "$enc_backup" --no-safety-backup >/dev/null
+
+for ghost in \
+    "$state_a/sites/ghost-site.env" \
+    "$state_a/caddy/sites/ghost-site.caddy" \
+    "$state_a/secrets/site-tunnel-secrets/ghost-site.txt" \
+    "$state_a/secrets/academy-secrets/ghost-academy.txt" \
+    "$state_a/caddy/site-secrets/ghost-site.secret"; do
+    if [[ -e $ghost ]]; then
+        printf 'FAIL: restore did not purge post-backup site file: %s\n' "$ghost" >&2
+        exit 1
+    fi
+done
+if ! grep -Fq 'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public AUTHORIZATION authentik;' "$repo_root/oscar-hub.sh"; then
+    printf 'FAIL: cmd_restore must reset Authentik public schema before replaying authentik.sql\n' >&2
+    exit 1
+fi
 
 # Verify restore REJECTS malicious tarballs (symlink, hardlink, .. traversal, absolute path)
 for attack in symlink hardlink traversal abspath; do
