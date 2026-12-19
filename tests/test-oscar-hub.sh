@@ -825,6 +825,9 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest on n
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest status north-gate | grep -Fq 'MOBILE INGEST ON'
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest {"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "path_regexp mobile_path ^/sensorhub/buckets/mobile/"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "max_size 18MB"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "header_up -Cookie"
+assert_contains "$state_a/caddy/sites/north-gate.caddy" "header_down -Set-Cookie"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "header_up -X-Authentik-*"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "header_up -X-Oscar-Tunnel-Secret"
 
