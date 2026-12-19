@@ -138,7 +138,7 @@ sudo ./oscar-hub.sh mobile-ingest status
 sudo ./oscar-hub.sh mobile-ingest off north-gate
 ```
 
-When enabled for a site, Caddy enforces strict Layer-7 path matching (`GET`/`POST` on `/sensorhub/buckets/mobile/<lane>` only), strips `X-Authentik-*`, `X-Oscar-Tunnel-Secret`, and `X-Hub-Internal-Secret` so phones can never spoof Trusted Tunnel SSO, respects Hub Maintenance Mode (`503`), and leaves every other site path (`/`, `/login`, `/admin`, `/sensorhub/api/*`, other buckets) locked behind Authentik Zero-Trust Forward-Auth.
+When enabled for a site, Caddy enforces strict Layer-7 path matching (`GET`/`POST` on `/sensorhub/buckets/mobile/<lane>` only), enforces an `18MB` edge request-body cap (`request_body { max_size 18MB }`), strips `Cookie`, `Set-Cookie`, `X-Authentik-*`, `X-Oscar-Tunnel-Secret`, and `X-Hub-Internal-Secret` so phones authenticate statelessly with lane-bound `Authorization: Bearer oscar_mob_*` tokens (or explicit Basic `allowedUsers`) and can never spoof Trusted Tunnel SSO or carry browser sessions, respects Hub Maintenance Mode (`503`), and leaves every other site path (`/`, `/login`, `/admin`, `/sensorhub/api/*`, other buckets) locked behind Authentik Zero-Trust Forward-Auth.
 
 ---
 
