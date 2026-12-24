@@ -41,7 +41,7 @@ services:
         max-file: "3"
 
   hub-tailscale:
-    image: docker.io/tailscale/tailscale:${TAILSCALE_VERSION:-v1.106.7}
+    image: docker.io/tailscale/tailscale:${TAILSCALE_VERSION:-v1.106.6}
     user: "10002:10002"
     restart: unless-stopped
     read_only: true
