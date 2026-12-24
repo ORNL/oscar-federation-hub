@@ -35,6 +35,15 @@ Designed for non-IT administrators and periodic security patching, `oscar-federa
    - `hub.example.org` → Hub IP
    - `*.hub.example.org` → Hub IP (covers `auth.*`, `vpn.*`, `academy.*`, `<site>.*`, and `<site>-sandbox.*`)
 
+### Host SSH & Cloud Firewall Hardening (Recommended Before Public Exposure)
+
+Because the Hub VM sits on a public IP, harden host SSH before enabling public traffic:
+
+1. **Enforce key-only SSH (`sshd_config.d`):** Drop in `/etc/ssh/sshd_config.d/99-oscar-hardening.conf` with `PermitRootLogin no`, `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `AuthenticationMethods publickey`, `X11Forwarding no`, `MaxAuthTries 3`, and `AllowUsers <admin-user>`, validate with `sudo sshd -t`, reload `ssh`, and verify a fresh login before closing your active session.
+2. **Enable `fail2ban`:** Install `fail2ban` + `python3-systemd` and enable an `[sshd]` jail (`backend = systemd`, `journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd` on Ubuntu 24.04+).
+3. **Restrict inbound `22/tcp` at the cloud VPC firewall:** After verifying out-of-band console/tunnel access works even when Docker/Headscale are stopped (for example, GCP Identity-Aware Proxy `35.235.240.0/20` via `gcloud compute ssh --tunnel-through-iap`), remove `0.0.0.0/0` on `22/tcp` and allow only your cloud IAP range (and optional static admin egress IP). Never lock `22/tcp` before proving out-of-band access succeeds.
+4. **Pause cleanly when offline:** If taking the Hub offline for extended maintenance, stop the Docker stack and disable `oscar-hub-agent.timer` and `oscar-hub-agent.path` until resume; keep `80/tcp` ready on resume so Caddy can renew Let's Encrypt ACME HTTP-01 certificates before their 90-day expiry.
+
 ---
 
 ## 3-Step Quickstart

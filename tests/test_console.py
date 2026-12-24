@@ -102,6 +102,31 @@ class CompatibilityGuardTests(unittest.TestCase):
         matches = re.findall(r"^\s+AUTHENTIK_WEB__BASE_URL:\s+", compose_text, flags=re.MULTILINE)
         self.assertEqual(len(matches), 2)
 
+    def test_versions_env_has_clean_versions_and_valid_separate_digests(self) -> None:
+        kv = compatibility.parse_kv_file((REPO_ROOT / "versions.env").read_text(encoding="utf-8"))
+        for prefix in ("HEADSCALE", "TAILSCALE", "CADDY", "AUTHENTIK", "POSTGRES", "PYTHON"):
+            ver = kv.get(f"{prefix}_VERSION", "")
+            dig = kv.get(f"{prefix}_DIGEST", "")
+            self.assertTrue(ver, f"Missing {prefix}_VERSION")
+            self.assertNotIn("@sha256:", ver, f"{prefix}_VERSION must stay clean without @sha256:")
+            self.assertRegex(dig, r"^sha256:[0-9a-f]{64}$", f"Invalid {prefix}_DIGEST: {dig}")
+
+    def test_digest_only_refresh_detected_as_safe_patch(self) -> None:
+        cur = {
+            "POSTGRES_VERSION": "16-alpine",
+            "POSTGRES_DIGEST": "sha256:" + "a" * 64,
+            "PYTHON_VERSION": "3.12-alpine",
+            "PYTHON_DIGEST": "sha256:" + "b" * 64,
+        }
+        tgt = dict(cur)
+        tgt["POSTGRES_DIGEST"] = "sha256:" + "c" * 64
+        plan = compatibility.evaluate_upgrade_plan(cur, tgt, live_pg_major=16)
+        self.assertFalse(plan["blocked"])
+        self.assertTrue(plan["hasVersionChanges"])
+        pg_comp = next(c for c in plan["components"] if c["envKey"] == "POSTGRES_VERSION")
+        self.assertEqual(pg_comp["status"], "safe-patch")
+        self.assertTrue(pg_comp["requiresBackup"])
+
 
 class HubConsoleServerSecurityTests(unittest.TestCase):
     def setUp(self) -> None:

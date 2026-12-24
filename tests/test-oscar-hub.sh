@@ -858,6 +858,13 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest off 
 assert_not_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest"
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest status north-gate | grep -Fq 'MOBILE INGEST OFF'
 
+# Verify separate *_DIGEST pins are written to compose.env without polluting portal HTML version badges
+assert_contains "$state_a/compose.env" "HEADSCALE_DIGEST=sha256:"
+assert_contains "$state_a/compose.env" "POSTGRES_DIGEST=sha256:"
+assert_contains "$state_a/compose.env" "PYTHON_DIGEST=sha256:"
+assert_not_contains "$state_a/portal/index.html" "@sha256:"
+assert_contains "$repo_root/oscar-hub.sh" "chmod 0644 /etc/apt/sources.list.d/docker.list"
+
 printf '11. Running Hub Control Center & Breaking-Change Guard Python unit tests...\n'
 python3 -m unittest discover -s "$repo_root/tests" -p 'test_*.py' -v
 

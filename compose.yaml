@@ -9,7 +9,7 @@ name: oscar-hub
 
 services:
   headscale:
-    image: docker.io/headscale/headscale:${HEADSCALE_VERSION:-v0.29.9}
+    image: docker.io/headscale/headscale:${HEADSCALE_VERSION:-v0.29.9}@${HEADSCALE_DIGEST:-sha256:283bc78297214ae91da36c90ac0ee71c81a98afc2d47e0f4bd1eecde049ae1c8}
     command: ["serve"]
     restart: unless-stopped
     read_only: true
@@ -41,7 +41,7 @@ services:
         max-file: "3"
 
   hub-tailscale:
-    image: docker.io/tailscale/tailscale:${TAILSCALE_VERSION:-v1.106.6}
+    image: docker.io/tailscale/tailscale:${TAILSCALE_VERSION:-v1.106.6}@${TAILSCALE_DIGEST:-sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45}
     user: "10002:10002"
     restart: unless-stopped
     read_only: true
@@ -122,7 +122,7 @@ services:
         max-file: "3"
 
   authentik-postgres:
-    image: docker.io/library/postgres:${POSTGRES_VERSION:-16-alpine}
+    image: docker.io/library/postgres:${POSTGRES_VERSION:-16-alpine}@${POSTGRES_DIGEST:-sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93}
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -161,7 +161,7 @@ services:
         max-file: "3"
 
   authentik-server:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.11.1}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.11.1}@${AUTHENTIK_DIGEST:-sha256:14657b22a2a406c7f33bf4884c6bef5ae69ac328fd9e8df183adccd9b28f1c9d}
     command: server
     restart: unless-stopped
     cap_drop:
@@ -205,7 +205,7 @@ services:
         max-file: "3"
 
   authentik-worker:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.11.1}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_VERSION:-2026.11.1}@${AUTHENTIK_DIGEST:-sha256:14657b22a2a406c7f33bf4884c6bef5ae69ac328fd9e8df183adccd9b28f1c9d}
     command: worker
     restart: unless-stopped
     cap_drop:
@@ -252,6 +252,7 @@ services:
       context: ./console
       args:
         PYTHON_VERSION: "${PYTHON_VERSION:-3.12-alpine}"
+        PYTHON_DIGEST: "${PYTHON_DIGEST:-sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc}"
     image: oscar-hub-console:local
     user: "10003:10003"
     restart: unless-stopped
@@ -296,7 +297,7 @@ services:
         max-file: "3"
 
   caddy:
-    image: docker.io/library/caddy:${CADDY_VERSION:-2.11.9-alpine}
+    image: docker.io/library/caddy:${CADDY_VERSION:-2.11.9-alpine}@${CADDY_DIGEST:-sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0}
     restart: unless-stopped
     read_only: true
     cap_drop:
