@@ -158,7 +158,7 @@ Updating via the UI (**Apply Tested Hub Update**) or CLI (`sudo ./oscar-hub.sh u
 
 1. **Tested ORNL Pins Only:** Upgrades apply tested `versions.env` pins + matching Caddy/Blueprint templates from `ORNL/oscar-federation-hub`, never floating `:latest` tags. Upstream component advisories are shown separately as read-only intelligence.
 2. **PostgreSQL Major-Version Guard:** Inspects the live database `PG_VERSION` and **blocks** major-version jumps (e.g., PostgreSQL `16` -> `17`) that would break the data directory without a dump/restore migration.
-3. **Authentik Sequential-Minor & Downgrade Guard:** **Blocks** skipping an Authentik minor release (e.g., `2026.8` -> `2026.12` skipping `2026.10`) or in-place downgrades, because Authentik database migrations are sequential and one-way.
+3. **Authentik Sequential-Minor & Downgrade Guard:** **Blocks** skipping an Authentik quarterly minor release (e.g., `2026.8` -> `2027.2` skipping `2026.11`) or in-place downgrades, because Authentik database migrations are sequential and one-way.
 4. **Config Validation + Atomic Backup + Automatic Rollback:** Validates `compose.yaml` and `Caddyfile` syntax before restart, automatically creates a verified atomic backup (`Authentik PostgreSQL dump + Headscale DB + state/`), and **automatically rolls back** the repo and restores the pre-upgrade backup if any container fails healthchecks.
 
 ### Equivalent CLI Reference

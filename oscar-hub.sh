@@ -671,6 +671,7 @@ AUTHENTIK_SECRET_KEY=$ak_secret
 AUTHENTIK_BOOTSTRAP_PASSWORD=$ak_bootstrap
 AUTHENTIK_BOOTSTRAP_EMAIL=$admin_email
 AUTHENTIK_BOOTSTRAP_TOKEN=$ak_token
+AUTHENTIK_WEB__BASE_URL=https://auth.$hub_domain
 EOF
     chmod 0600 "$compose_env_file"
 }

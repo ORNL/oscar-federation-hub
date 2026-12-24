@@ -51,28 +51,28 @@ class CompatibilityGuardTests(unittest.TestCase):
         self.assertTrue(any("PostgreSQL" in b for b in plan["blockers"]))
 
     def test_authentik_sequential_minor_allowed_with_backup_note(self) -> None:
-        cur = {"AUTHENTIK_VERSION": "2026.8.7"}
-        tgt = {"AUTHENTIK_VERSION": "2026.10.1"}
-        plan = compatibility.evaluate_upgrade_plan(cur, tgt)
-        self.assertFalse(plan["blocked"])
-        self.assertTrue(any("Authentik" in w for w in plan["warnings"]))
+        # Quarterly 2026+ cadence (e.g., 2026.8.7 -> 2026.11.1, 2026.11.1 -> 2027.2.0)
+        for cur_v, tgt_v in (("2026.8.7", "2026.11.1"), ("2026.11.1", "2027.2.0"), ("2026.8.7", "2026.10.1")):
+            plan = compatibility.evaluate_upgrade_plan({"AUTHENTIK_VERSION": cur_v}, {"AUTHENTIK_VERSION": tgt_v})
+            self.assertFalse(plan["blocked"], f"Expected {cur_v} -> {tgt_v} to be allowed")
+            self.assertEqual(plan["components"][3]["status"], "tested-minor")
+            self.assertTrue(any("Authentik" in w for w in plan["warnings"]))
 
     def test_authentik_skipped_minor_blocked(self) -> None:
-        cur = {"AUTHENTIK_VERSION": "2026.8.7"}
-        tgt = {"AUTHENTIK_VERSION": "2026.12.0"}
-        plan = compatibility.evaluate_upgrade_plan(cur, tgt)
-        self.assertTrue(plan["blocked"])
-        self.assertTrue(any("skips an intermediate minor release" in b for b in plan["blockers"]))
+        for cur_v, tgt_v in (("2026.8.7", "2026.12.0"), ("2026.8.7", "2027.2.0"), ("2026.5.10", "2026.11.1")):
+            plan = compatibility.evaluate_upgrade_plan({"AUTHENTIK_VERSION": cur_v}, {"AUTHENTIK_VERSION": tgt_v})
+            self.assertTrue(plan["blocked"], f"Expected {cur_v} -> {tgt_v} to be blocked")
+            self.assertTrue(any("skips an intermediate minor release" in b for b in plan["blockers"]))
 
     def test_authentik_downgrade_blocked(self) -> None:
-        cur = {"AUTHENTIK_VERSION": "2026.10.0"}
+        cur = {"AUTHENTIK_VERSION": "2026.11.1"}
         tgt = {"AUTHENTIK_VERSION": "2026.8.7"}
         plan = compatibility.evaluate_upgrade_plan(cur, tgt)
         self.assertTrue(plan["blocked"])
 
     def test_upstream_advisory_classifier(self) -> None:
         self.assertEqual(
-            compatibility.classify_upstream_delta("Headscale", "v0.29.8", "v0.29.8")["level"],
+            compatibility.classify_upstream_delta("Headscale", "v0.29.9", "v0.29.9")["level"],
             "up-to-date",
         )
         self.assertEqual(
@@ -80,9 +80,27 @@ class CompatibilityGuardTests(unittest.TestCase):
             "patch",
         )
         self.assertEqual(
+            compatibility.classify_upstream_delta("Authentik", "2026.8.7", "version/2026.11.1")["level"],
+            "minor",
+        )
+        self.assertEqual(
+            compatibility.classify_upstream_delta("Authentik", "2026.11.1", "version/2027.2.0")["level"],
+            "minor",
+        )
+        self.assertEqual(
+            compatibility.classify_upstream_delta("Authentik", "2026.8.7", "version/2027.2.0")["level"],
+            "major",
+        )
+        self.assertEqual(
             compatibility.classify_upstream_delta("Authentik", "2026.8.7", "version/2026.12.0")["level"],
             "major",
         )
+
+    def test_compose_sets_authentik_base_url_for_2026_11_bootstrap(self) -> None:
+        compose_text = (REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")
+        # Both authentik-server and authentik-worker must pass AUTHENTIK_WEB__BASE_URL
+        matches = re.findall(r"^\s+AUTHENTIK_WEB__BASE_URL:\s+", compose_text, flags=re.MULTILINE)
+        self.assertEqual(len(matches), 2)
 
 
 class HubConsoleServerSecurityTests(unittest.TestCase):
