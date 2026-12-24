@@ -305,28 +305,44 @@ def evaluate_upgrade_plan(
 ) -> dict[str, Any]:
     """Evaluate a complete versions.env upgrade plan and summarize safety/blockers."""
     mapping = [
-        ("Headscale", "HEADSCALE_VERSION"),
-        ("Tailscale", "TAILSCALE_VERSION"),
-        ("Caddy", "CADDY_VERSION"),
-        ("Authentik", "AUTHENTIK_VERSION"),
-        ("PostgreSQL", "POSTGRES_VERSION"),
-        ("Python", "PYTHON_VERSION"),
+        ("Headscale", "HEADSCALE_VERSION", "HEADSCALE_DIGEST"),
+        ("Tailscale", "TAILSCALE_VERSION", "TAILSCALE_DIGEST"),
+        ("Caddy", "CADDY_VERSION", "CADDY_DIGEST"),
+        ("Authentik", "AUTHENTIK_VERSION", "AUTHENTIK_DIGEST"),
+        ("PostgreSQL", "POSTGRES_VERSION", "POSTGRES_DIGEST"),
+        ("Python", "PYTHON_VERSION", "PYTHON_DIGEST"),
     ]
     components: list[dict[str, Any]] = []
     blockers: list[str] = []
     warnings: list[str] = []
     has_changes = False
 
-    for label, key in mapping:
+    for label, key, digest_key in mapping:
         cur_v = current_versions.get(key, "")
         tgt_v = target_versions.get(key, cur_v)
+        cur_d = current_versions.get(digest_key, "").strip()
+        tgt_d = target_versions.get(digest_key, "").strip()
         result = evaluate_component_change(
             label,
             cur_v,
             tgt_v,
             live_pg_major=live_pg_major if key == "POSTGRES_VERSION" else None,
         )
+        if result["status"] == "up-to-date" and tgt_d and cur_d != tgt_d:
+            result = {
+                "component": label,
+                "current": cur_v.strip(),
+                "target": (tgt_v or cur_v).strip(),
+                "status": "safe-patch",
+                "blocked": False,
+                "requiresBackup": label.lower() in ("postgresql", "authentik", "headscale"),
+                "reason": "Pinned container image digest refresh (same release tag).",
+            }
         result["envKey"] = key
+        if tgt_d or cur_d:
+            result["digestEnvKey"] = digest_key
+            result["currentDigest"] = cur_d
+            result["targetDigest"] = tgt_d or cur_d
         components.append(result)
         if result["status"] != "up-to-date":
             has_changes = True

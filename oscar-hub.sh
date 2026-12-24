@@ -488,13 +488,29 @@ escape_html() {
 load_versions() {
     [[ -f $versions_file ]] || fail "Missing versions file: $versions_file"
     HEADSCALE_VERSION=$(read_kv "$versions_file" HEADSCALE_VERSION)
+    HEADSCALE_DIGEST=$(read_kv "$versions_file" HEADSCALE_DIGEST)
     TAILSCALE_VERSION=$(read_kv "$versions_file" TAILSCALE_VERSION)
+    TAILSCALE_DIGEST=$(read_kv "$versions_file" TAILSCALE_DIGEST)
     CADDY_VERSION=$(read_kv "$versions_file" CADDY_VERSION)
+    CADDY_DIGEST=$(read_kv "$versions_file" CADDY_DIGEST)
     AUTHENTIK_VERSION=$(read_kv "$versions_file" AUTHENTIK_VERSION)
+    AUTHENTIK_DIGEST=$(read_kv "$versions_file" AUTHENTIK_DIGEST)
     POSTGRES_VERSION=$(read_kv "$versions_file" POSTGRES_VERSION)
+    POSTGRES_DIGEST=$(read_kv "$versions_file" POSTGRES_DIGEST)
     PYTHON_VERSION=$(read_kv "$versions_file" PYTHON_VERSION)
+    PYTHON_DIGEST=$(read_kv "$versions_file" PYTHON_DIGEST)
     [[ -n $PYTHON_VERSION ]] || PYTHON_VERSION="3.12-alpine"
-    export HEADSCALE_VERSION TAILSCALE_VERSION CADDY_VERSION AUTHENTIK_VERSION POSTGRES_VERSION PYTHON_VERSION
+    export HEADSCALE_VERSION HEADSCALE_DIGEST TAILSCALE_VERSION TAILSCALE_DIGEST \
+        CADDY_VERSION CADDY_DIGEST AUTHENTIK_VERSION AUTHENTIK_DIGEST \
+        POSTGRES_VERSION POSTGRES_DIGEST PYTHON_VERSION PYTHON_DIGEST
+}
+
+postgres_image_ref() {
+    if [[ -n ${POSTGRES_DIGEST:-} ]]; then
+        printf 'docker.io/library/postgres:%s@%s' "$POSTGRES_VERSION" "$POSTGRES_DIGEST"
+    else
+        printf 'docker.io/library/postgres:%s' "$POSTGRES_VERSION"
+    fi
 }
 
 require_initialized() {
@@ -655,11 +671,17 @@ write_compose_env() {
 HUB_STATE_DIR=$state_dir
 HUB_DOMAIN=$hub_domain
 HEADSCALE_VERSION=$HEADSCALE_VERSION
+HEADSCALE_DIGEST=$HEADSCALE_DIGEST
 TAILSCALE_VERSION=$TAILSCALE_VERSION
+TAILSCALE_DIGEST=$TAILSCALE_DIGEST
 CADDY_VERSION=$CADDY_VERSION
+CADDY_DIGEST=$CADDY_DIGEST
 AUTHENTIK_VERSION=$AUTHENTIK_VERSION
+AUTHENTIK_DIGEST=$AUTHENTIK_DIGEST
 POSTGRES_VERSION=$POSTGRES_VERSION
+POSTGRES_DIGEST=$POSTGRES_DIGEST
 PYTHON_VERSION=$PYTHON_VERSION
+PYTHON_DIGEST=$PYTHON_DIGEST
 HUB_HEADSCALE_URL=https://vpn.$hub_domain
 CADDY_BIND_ADDRESS=${bind_addr:-0.0.0.0}
 HEADSCALE_STUN_BIND=${stun_bind:-0.0.0.0}
@@ -1798,6 +1820,7 @@ cmd_install_prereqs() {
     arch=$(dpkg --print-architecture)
     printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' \
         "$arch" "$codename" >/etc/apt/sources.list.d/docker.list
+    chmod 0644 /etc/apt/sources.list.d/docker.list
     apt-get update -qq
     apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin >/dev/null
     systemctl enable --now docker
@@ -1860,6 +1883,9 @@ AccuracySec=2s
 WantedBy=timers.target
 EOF
 
+    chmod 0644 "$systemd_dir/oscar-hub-agent.service" \
+        "$systemd_dir/oscar-hub-agent.path" \
+        "$systemd_dir/oscar-hub-agent.timer"
     systemctl daemon-reload
     systemctl enable --now oscar-hub-agent.path >/dev/null 2>&1 || true
     systemctl restart oscar-hub-agent.path >/dev/null 2>&1 || true
@@ -3453,7 +3479,7 @@ cmd_backup() {
             docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
                 -v oscar-hub_headscale_data:/src:ro \
                 -v "$payload_dir:/dst" \
-                "docker.io/library/postgres:$POSTGRES_VERSION" \
+                "$(postgres_image_ref)" \
                 tar -C /src -czf /dst/headscale-data.tar.gz .
         fi
     fi
@@ -3595,7 +3621,7 @@ cmd_restore() {
         docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
             -v oscar-hub_headscale_data:/dst \
             -v "$extracted_dir:/src:ro" \
-            "docker.io/library/postgres:$POSTGRES_VERSION" \
+            "$(postgres_image_ref)" \
             sh -ec 'rm -rf /dst/* /dst/.[!.]* /dst/..?* 2>/dev/null || true; tar -oxzf /src/headscale-data.tar.gz -C /dst'
     fi
 
