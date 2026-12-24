@@ -55,6 +55,7 @@ if [[ -e "$state_a/secrets/oscar-tunnel-shared-secret.txt" ]]; then
     exit 1
 fi
 assert_not_contains "$state_a/compose.env" "OSCAR_TUNNEL_SHARED_SECRET="
+assert_contains "$state_a/compose.env" "AUTHENTIK_WEB__BASE_URL=https://auth.hub.example.org"
 
 # Ensure hub-backup-key.txt is NEVER mirrored into hub-console secrets (H-13)
 [[ ! -e "$state_a/console/secrets/hub-backup-key.txt" ]] || {
@@ -836,7 +837,7 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" maintenance on nor
 assert_contains "$state_a/caddy/sites/north-gate.caddy" "@mobile_ingest {"
 assert_contains "$state_a/caddy/sites/north-gate.caddy" '"status": "maintenance"'
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    caddy_tag=$(awk -F= '/^CADDY_IMAGE_TAG=/{print $2}' "$repo_root/versions.env")
+    caddy_tag=$(awk -F= '/^CADDY_VERSION=/{print $2}' "$repo_root/versions.env")
     if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
         docker run --rm \
             -e HUB_DOMAIN=hub.example.test \

@@ -45,7 +45,7 @@ def parse_kv_file(text: str) -> dict[str, str]:
 
 
 def _authentik_minor_distance(cur: tuple[int, int, int], tgt: tuple[int, int, int]) -> int:
-    """Authentik uses CalVer YYYY.M.P with bi-monthly minor releases (2, 4, 6, 8, 10, 12)."""
+    """Authentik uses CalVer YYYY.M.P with quarterly minor releases (2, 5, 8, 11)."""
     cur_months = cur[0] * 12 + cur[1]
     tgt_months = tgt[0] * 12 + tgt[1]
     return tgt_months - cur_months
@@ -154,7 +154,7 @@ def evaluate_component_change(
                 "requiresBackup": True,
                 "reason": f"Same Authentik minor series ({cur_t[0]}.{cur_t[1]}.x) security/bugfix patch.",
             }
-        if 0 < month_delta <= 2:
+        if 0 < month_delta <= 3:
             return {
                 "component": component,
                 "current": cur_clean,
@@ -279,7 +279,7 @@ def classify_upstream_delta(component: str, pinned_raw: str, upstream_raw: str) 
         delta = _authentik_minor_distance(cur_t, up_t)
         if delta == 0:
             return {"level": "patch", "label": "Patch upstream"}
-        if delta <= 2:
+        if delta <= 3:
             return {"level": "minor", "label": "Minor upstream (await ORNL test)"}
         return {"level": "major", "label": "Multi-minor upstream (step upgrade)"}
 
