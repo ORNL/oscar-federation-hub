@@ -1166,6 +1166,71 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         self.assertIn("header_up -X-Oscar-Tunnel-Secret", sandbox_block)
         self.assertIn("header_up -X-Hub-Internal-Secret", sandbox_block)
 
+    def test_academy_live_pool_and_drain_badge_contract(self) -> None:
+        (self.meta_dir / "academy.json").write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "slug": "academy",
+                    "displayName": "OSCAR Academy",
+                    "mode": "tunnel",
+                    "nodeName": "oscar-academy",
+                    "hostname": "academy.hub.example.org",
+                    "url": "https://academy.hub.example.org/",
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 1. Older proxy (no academyLive in status.json) gracefully omits academy.live
+        (self.console_dir / "status.json").write_text(
+            json.dumps({"wireguardNodes": [{"name": "oscar-academy", "online": True, "ipv4": "100.64.0.9"}]}),
+            encoding="utf-8",
+        )
+        code, ov, _ = self._req("GET", "/api/hub/overview")
+        self.assertEqual(code, 200)
+        self.assertNotIn("live", ov["academy"])
+
+        # 2. v4.6.4+ proxy exposes sanitized zero-PII live seat & drain metrics (strips extra PII keys)
+        (self.console_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "wireguardNodes": [{"name": "oscar-academy", "online": True, "ipv4": "100.64.0.9"}],
+                    "academyLive": {
+                        "activeSessions": 3,
+                        "effectiveMaxSessions": 4,
+                        "configuredMaxSessions": 6,
+                        "waitingCount": 2,
+                        "draining": True,
+                        "drainReason": "Upgrading\nAcademy",
+                        "orgSopConfigured": True,
+                        "version": "4.6.4",
+                        "usernames": ["alice", "bob"],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        for hdrs in (None, {"X-Authentik-Username": "op1", "X-Authentik-Groups": "oscar-operators"}):
+            code, ov2, _ = self._req("GET", "/api/hub/overview", headers=hdrs)
+            self.assertEqual(code, 200)
+            live = ov2["academy"].get("live")
+            self.assertIsInstance(live, dict)
+            self.assertEqual(live["activeSessions"], 3)
+            self.assertEqual(live["effectiveMaxSessions"], 4)
+            self.assertEqual(live["configuredMaxSessions"], 6)
+            self.assertEqual(live["waitingCount"], 2)
+            self.assertTrue(live["draining"])
+            self.assertEqual(live["drainReason"], "UpgradingAcademy")
+            self.assertTrue(live["orgSopConfigured"])
+            self.assertEqual(live["version"], "4.6.4")
+            self.assertNotIn("usernames", live)
+
+        # 3. Console UI renders live seat & drain badges cleanly without .innerHTML
+        app_js = (Path(__file__).resolve().parent.parent / "console" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("academy-live-seats-badge", app_js)
+        self.assertIn("academy-live-draining-badge", app_js)
+        self.assertNotIn(".innerHTML", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

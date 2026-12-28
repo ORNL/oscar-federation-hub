@@ -802,6 +802,99 @@ PY
 }
 
 # Remove Academy and verify complete cleanup
+# First verify host-side publish_host_status polls /_academy/api/pool with X-Oscar-Academy-Secret,
+# writes bounded zero-PII academyLive into status.json, strips unexpected/PII keys, and omits cleanly on 404.
+python3 - "$repo_root/oscar-hub.sh" "$state_a" <<'PY'
+import http.server, json, os, pathlib, socketserver, subprocess, sys, threading
+
+hub_sh, state_dir = sys.argv[1:3]
+sec_file = pathlib.Path(state_dir) / "secrets" / "academy-secrets" / "academy.txt"
+expected_secret = sec_file.read_text(encoding="utf-8").strip()
+mode_box = {"status": 200}
+
+
+class MockAcademyPool(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/_academy/api/pool":
+            self.send_response(404)
+            self.end_headers()
+            return
+        if self.headers.get("X-Oscar-Academy-Secret") != expected_secret:
+            self.send_response(403)
+            self.end_headers()
+            return
+        if mode_box["status"] != 200:
+            self.send_response(mode_box["status"])
+            self.end_headers()
+            return
+        payload = json.dumps({
+            "activeSessions": 2,
+            "effectiveMaxSessions": 4,
+            "configuredMaxSessions": 6,
+            "waitingCount": 1,
+            "draining": True,
+            "drainReason": "Scheduled update",
+            "orgSopConfigured": True,
+            "version": "4.6.4",
+            "traineeUsernames": ["should-never-leak"],
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, format, *args):
+        pass
+
+
+with socketserver.TCPServer(("127.0.0.1", 0), MockAcademyPool) as srv:
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        env = dict(os.environ)
+        env["OSCAR_HUB_STATE_DIR"] = state_dir
+        env["OSCAR_HUB_ACADEMY_POOL_URL"] = f"http://127.0.0.1:{port}/_academy/api/pool"
+        subprocess.run(["bash", hub_sh, "agent-tick"], env=env, check=True, stdout=subprocess.DEVNULL)
+        st = json.loads((pathlib.Path(state_dir) / "console" / "data" / "status.json").read_text(encoding="utf-8"))
+        live = st.get("academyLive")
+        assert isinstance(live, dict), f"expected academyLive in status.json, got {st}"
+        assert live["activeSessions"] == 2
+        assert live["effectiveMaxSessions"] == 4
+        assert live["configuredMaxSessions"] == 6
+        assert live["waitingCount"] == 1
+        assert live["draining"] is True
+        assert live["drainReason"] == "Scheduled update"
+        assert live["orgSopConfigured"] is True
+        assert live["version"] == "4.6.4"
+        assert "traineeUsernames" not in live, "unexpected/PII field leaked into status.json"
+
+        ac_txt = subprocess.check_output(["bash", hub_sh, "academy-status"], env=env, text=True)
+        assert "Live Pool            : 2 / 4 seats" in ac_txt, ac_txt
+        assert "1 waiting" in ac_txt, ac_txt
+        assert "DRAINING (Scheduled update)" in ac_txt, ac_txt
+
+        # Older proxy returning 404 omits academyLive cleanly
+        mode_box["status"] = 404
+        subprocess.run(["bash", hub_sh, "agent-tick"], env=env, check=True, stdout=subprocess.DEVNULL)
+        st2 = json.loads((pathlib.Path(state_dir) / "console" / "data" / "status.json").read_text(encoding="utf-8"))
+        assert "academyLive" not in st2, f"expected academyLive omitted on 404, got {st2}"
+    finally:
+        srv.shutdown()
+PY
+
+# Verify hub-console remains isolated strictly on console_net (NEVER tunnel_net)
+python3 - "$repo_root/compose.yaml" <<'PY'
+import pathlib, re, sys
+txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"(?ms)^  hub-console:\n(.*?)(?=^  [a-z0-9-]+:|\Z)", txt)
+assert m, "hub-console service block not found"
+block = m.group(1)
+assert "console_net" in block, "hub-console must attach to console_net"
+assert "tunnel_net" not in block, "hub-console must NEVER attach to tunnel_net"
+PY
+
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-academy --dry-run >/dev/null
 [[ ! -e "$state_a/academy.json" \
     && ! -e "$state_a/console/meta/academy.json" \

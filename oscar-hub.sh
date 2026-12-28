@@ -1445,11 +1445,18 @@ publish_host_status() {
         agent_active="true"
     fi
 
-    local containers_raw="[]" nodes_raw="[]" live_pg="" git_commit="" git_branch="" git_date=""
+    local containers_raw="[]" nodes_raw="[]" live_pg="" git_commit="" git_branch="" git_date="" hub_ts_ip=""
     if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
         containers_raw=$(run_compose ps --format json 2>/dev/null || printf '[]')
         if run_compose ps --status running --services 2>/dev/null | grep -Fxq headscale; then
             nodes_raw=$(run_compose exec -T headscale headscale nodes list -o json 2>/dev/null || printf '[]')
+        fi
+        if run_compose ps --status running --services 2>/dev/null | grep -Fxq hub-tailscale; then
+            local ts_cid=""
+            ts_cid=$(run_compose ps -q hub-tailscale 2>/dev/null | head -n 1 || true)
+            if [[ -n $ts_cid ]]; then
+                hub_ts_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$ts_cid" 2>/dev/null | awk '{print $1}' || true)
+            fi
         fi
         live_pg=$(detect_live_postgres_major)
     fi
@@ -1459,12 +1466,194 @@ publish_host_status() {
         git_date=$(git -C "$repo_root" log -1 --format=%cI HEAD 2>/dev/null || true)
     fi
 
-    python3 - "$agent_active" "$containers_raw" "$nodes_raw" "$live_pg" "$git_commit" "$git_branch" "$git_date" "$state_dir" "$backups_dir" <<'PY' \
+    python3 - "$agent_active" "$containers_raw" "$nodes_raw" "$live_pg" "$git_commit" "$git_branch" "$git_date" "$state_dir" "$backups_dir" "$academy_file" "$academy_secrets_dir" "$hub_ts_ip" <<'PY' \
         | safe_atomic_write_console_file "$console_data_dir" "status.json" 0640 0 10003
-import datetime as dt, json, os, pathlib, re, shutil, sys
+import datetime as dt, json, os, pathlib, re, shutil, socket, struct, sys, urllib.parse
 
-agent_str, containers_raw, nodes_raw, live_pg, git_commit, git_branch, git_date, state_dir, backups_dir = sys.argv[1:10]
+agent_str, containers_raw, nodes_raw, live_pg, git_commit, git_branch, git_date, state_dir, backups_dir, academy_file_path, academy_secrets_dir_path, hub_ts_ip = sys.argv[1:13]
 backup_re = re.compile(r"^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.enc)?\Z")
+slug_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\Z")
+node_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+
+def _read_http_json_response(sock: socket.socket, max_bytes: int = 16384) -> dict | None:
+    chunks: list[bytes] = []
+    total = 0
+    while total < max_bytes:
+        data = sock.recv(min(4096, max_bytes - total))
+        if not data:
+            break
+        chunks.append(data)
+        total += len(data)
+    raw = b"".join(chunks)
+    sep = raw.find(b"\r\n\r\n")
+    if sep < 0:
+        return None
+    head = raw[:sep].decode("latin-1", errors="replace")
+    body = raw[sep + 4 :]
+    first_line = head.splitlines()[0] if head else ""
+    parts = first_line.split()
+    if len(parts) < 2 or parts[1] != "200":
+        return None
+    if "transfer-encoding: chunked" in head.lower():
+        decoded = bytearray()
+        pos = 0
+        while pos < len(body):
+            crlf = body.find(b"\r\n", pos)
+            if crlf < 0:
+                break
+            try:
+                chunk_len = int(body[pos:crlf].split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                return None
+            if chunk_len == 0:
+                break
+            start = crlf + 2
+            end = start + chunk_len
+            if end > len(body):
+                break
+            decoded.extend(body[start:end])
+            pos = end + 2
+        body = bytes(decoded)
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _socks5_connect(proxy_host: str, proxy_port: int, target_host: str, target_port: int, timeout: float = 2.5) -> socket.socket:
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    sock.settimeout(timeout)
+    try:
+        sock.sendall(b"\x05\x01\x00")
+        greeting = sock.recv(2)
+        if greeting != b"\x05\x00":
+            raise OSError("SOCKS5 auth negotiation failed")
+        host_bytes = target_host.encode("ascii")
+        if len(host_bytes) > 255:
+            raise ValueError("target host too long")
+        req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + struct.pack("!H", target_port)
+        sock.sendall(req)
+        hdr = sock.recv(4)
+        if len(hdr) < 4 or hdr[0] != 5 or hdr[1] != 0:
+            raise OSError("SOCKS5 connect rejected")
+        atyp = hdr[3]
+        if atyp == 1:
+            sock.recv(6)
+        elif atyp == 3:
+            ln = sock.recv(1)
+            if ln:
+                sock.recv(ln[0] + 2)
+        elif atyp == 4:
+            sock.recv(18)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _sanitize_academy_live(raw: dict | None) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        active = int(raw.get("activeSessions", -1))
+        eff_max = int(raw.get("effectiveMaxSessions", raw.get("maxSessions", -1)))
+        cfg_max = int(raw.get("configuredMaxSessions", eff_max))
+        waiting = int(raw.get("waitingCount", 0))
+    except (TypeError, ValueError):
+        return None
+    if active < 0 or eff_max < 1 or cfg_max < 1 or waiting < 0:
+        return None
+    drain_reason = "".join(ch for ch in str(raw.get("drainReason") or "") if ord(ch) >= 32 and ord(ch) != 127).strip()[:160]
+    version = "".join(ch for ch in str(raw.get("version") or "") if ord(ch) >= 32 and ord(ch) != 127).strip()[:32]
+    return {
+        "activeSessions": active,
+        "effectiveMaxSessions": eff_max,
+        "configuredMaxSessions": cfg_max,
+        "waitingCount": waiting,
+        "draining": bool(raw.get("draining", False)),
+        "drainReason": drain_reason,
+        "orgSopConfigured": bool(raw.get("orgSopConfigured", False)),
+        "version": version,
+    }
+
+
+def _fetch_academy_live() -> dict | None:
+    ac_path = pathlib.Path(academy_file_path)
+    if not ac_path.is_file() or ac_path.is_symlink():
+        return None
+    try:
+        meta = json.loads(ac_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta, dict) or not meta.get("enabled"):
+        return None
+    slug = str(meta.get("slug") or "academy").strip().lower()
+    if not slug_re.match(slug):
+        return None
+    sec_path = pathlib.Path(academy_secrets_dir_path) / f"{slug}.txt"
+    if not sec_path.is_file() or sec_path.is_symlink():
+        return None
+    try:
+        secret = sec_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not secret or any(c in secret for c in "\r\n"):
+        return None
+
+    override_url = os.environ.get("OSCAR_HUB_ACADEMY_POOL_URL", "").strip()
+    mode = str(meta.get("mode") or "tunnel").strip().lower()
+    sock: socket.socket | None = None
+    try:
+        if override_url:
+            parsed = urllib.parse.urlparse(override_url)
+            if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+                return None
+            port = parsed.port or 80
+            path = parsed.path or "/_academy/api/pool"
+            host_hdr = f"{parsed.hostname}:{port}"
+            sock = socket.create_connection((parsed.hostname, port), timeout=2.5)
+            sock.settimeout(2.5)
+        elif mode == "local-upstream":
+            upstream = str(meta.get("localUpstream") or "").strip()
+            if ":" not in upstream:
+                return None
+            up_host, up_port_s = upstream.rsplit(":", 1)
+            up_port = int(up_port_s)
+            path = "/_academy/api/pool"
+            host_hdr = f"{up_host}:{up_port}"
+            sock = socket.create_connection((up_host, up_port), timeout=2.5)
+            sock.settimeout(2.5)
+        else:
+            if not hub_ts_ip:
+                return None
+            node_name = str(meta.get("nodeName") or "oscar-academy").strip().lower()
+            if not node_re.match(node_name):
+                return None
+            target_host = f"{node_name}.oscar.internal"
+            target_port = 18445
+            path = "/_academy/api/pool"
+            host_hdr = f"{target_host}:{target_port}"
+            sock = _socks5_connect(hub_ts_ip, 1055, target_host, target_port, timeout=2.5)
+
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_hdr}\r\n"
+            f"X-Oscar-Academy-Secret: {secret}\r\n"
+            f"Accept: application/json\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+        return _sanitize_academy_live(_read_http_json_response(sock))
+    except Exception:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
 containers = []
 raw_c = containers_raw.strip()
@@ -1576,6 +1765,9 @@ payload = {
     },
     "livePostgresMajor": int(live_pg) if live_pg.isdigit() else None,
 }
+academy_live = _fetch_academy_live()
+if academy_live is not None:
+    payload["academyLive"] = academy_live
 print(json.dumps(payload, indent=2))
 PY
 }
@@ -3170,6 +3362,17 @@ result = {
     "maintenanceMode": maint_mode,
     "maintenanceReason": maint_reason,
 }
+academy_live = None
+st_p = pathlib.Path(status_path)
+if st_p.is_file() and not st_p.is_symlink():
+    try:
+        st_data = json.loads(st_p.read_text(encoding="utf-8"))
+        if isinstance(st_data.get("academyLive"), dict):
+            academy_live = st_data["academyLive"]
+    except Exception:
+        pass
+if academy_live is not None:
+    result["live"] = academy_live
 
 if as_json:
     print(json.dumps(result, indent=2))
@@ -3189,6 +3392,20 @@ else:
             print("Peer Status          : offline (not enrolled yet)")
     else:
         print(f"Local Upstream       : http://{local_upstream}")
+    if academy_live is not None:
+        act = academy_live.get("activeSessions", 0)
+        eff = academy_live.get("effectiveMaxSessions", 0)
+        wait = academy_live.get("waitingCount", 0)
+        ver = academy_live.get("version") or ""
+        parts = [f"{act} / {eff} seats"]
+        if wait:
+            parts.append(f"{wait} waiting")
+        if academy_live.get("draining"):
+            reason = academy_live.get("drainReason") or "draining"
+            parts.append(f"DRAINING ({reason})")
+        if ver:
+            parts.append(f"OSCAR {ver}")
+        print(f"Live Pool            : {' · '.join(parts)}")
     if maint_mode:
         print(f"Maintenance Mode     : ON ({maint_reason or 'default'})")
     else:
