@@ -298,9 +298,10 @@ class HubConfig:
         online = True
         wireguard_ip = ""
         last_seen = ""
+        host_st = self.host_status()
         if mode == "tunnel":
             online = False
-            wg_nodes = self.host_status().get("wireguardNodes", [])
+            wg_nodes = host_st.get("wireguardNodes", [])
             if isinstance(wg_nodes, list):
                 for node in wg_nodes:
                     if not isinstance(node, dict):
@@ -315,7 +316,35 @@ class HubConfig:
                         last_seen = str(node.get("lastSeen") or "")
                         break
 
-        return {
+        live_payload: dict[str, Any] | None = None
+        raw_live = host_st.get("academyLive")
+        if isinstance(raw_live, dict):
+            try:
+                active_sessions = int(raw_live.get("activeSessions", -1))
+                eff_max = int(raw_live.get("effectiveMaxSessions", -1))
+                cfg_max = int(raw_live.get("configuredMaxSessions", eff_max))
+                waiting = int(raw_live.get("waitingCount", 0))
+            except (TypeError, ValueError):
+                active_sessions, eff_max, cfg_max, waiting = -1, -1, -1, -1
+            if active_sessions >= 0 and eff_max >= 1 and cfg_max >= 1 and waiting >= 0:
+                drain_reason = "".join(
+                    ch for ch in str(raw_live.get("drainReason") or "") if ord(ch) >= 32 and ord(ch) != 127
+                ).strip()[:160]
+                ver = "".join(
+                    ch for ch in str(raw_live.get("version") or "") if ord(ch) >= 32 and ord(ch) != 127
+                ).strip()[:32]
+                live_payload = {
+                    "activeSessions": active_sessions,
+                    "effectiveMaxSessions": eff_max,
+                    "configuredMaxSessions": cfg_max,
+                    "waitingCount": waiting,
+                    "draining": bool(raw_live.get("draining", False)),
+                    "drainReason": drain_reason,
+                    "orgSopConfigured": bool(raw_live.get("orgSopConfigured", False)),
+                    "version": ver,
+                }
+
+        result: dict[str, Any] = {
             "enabled": True,
             "slug": slug,
             "displayName": display,
@@ -332,6 +361,9 @@ class HubConfig:
             "lastSeen": last_seen if (include_internal_network and mode == "tunnel") else "",
             "localUpstream": local_upstream if (include_internal_network and mode == "local-upstream") else "",
         }
+        if live_payload is not None:
+            result["live"] = live_payload
+        return result
 
     def academy_secret(self) -> str:
         """Read the per-academy shared secret mirrored read-only for Hub Admins."""

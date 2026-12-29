@@ -292,6 +292,30 @@ function renderAcademy() {
   });
 
   const badges = [statusBadge, node('span', { className: 'badge badge-info', text: 'Zero-Click SSO' })];
+  const live = academy.live && typeof academy.live === 'object' ? academy.live : null;
+  const hasLiveSeats = Boolean(live && Number.isInteger(live.effectiveMaxSessions) && live.effectiveMaxSessions > 0);
+  if (!inMaintenance && hasLiveSeats) {
+    const active = Number.isInteger(live.activeSessions) ? live.activeSessions : 0;
+    const effMax = live.effectiveMaxSessions;
+    const waiting = Number.isInteger(live.waitingCount) && live.waitingCount > 0 ? live.waitingCount : 0;
+    const seatLabel = waiting > 0 ? `${active} / ${effMax} seats · ${waiting} waiting` : `${active} / ${effMax} seats`;
+    badges.push(
+      node('span', {
+        className: `badge ${active >= effMax ? 'badge-warn' : 'badge-ok'}`,
+        text: seatLabel,
+        dataset: { testid: 'academy-live-seats-badge' },
+      })
+    );
+  }
+  if (!inMaintenance && live && live.draining) {
+    badges.push(
+      node('span', {
+        className: 'badge badge-warn',
+        text: 'Draining',
+        dataset: { testid: 'academy-live-draining-badge' },
+      })
+    );
+  }
   if (isAdmin && academy.mode === 'tunnel') {
     badges.push(node('span', { className: 'badge badge-neutral', text: 'WireGuard Tunnel' }));
   }
@@ -303,6 +327,14 @@ function renderAcademy() {
     }),
     node('div', { className: 'site-meta', text: academy.hostname || academy.url || '' }),
   ];
+  if (!inMaintenance && live && live.draining) {
+    contentItems.push(
+      node('div', {
+        className: 'site-meta',
+        text: `Academy drain notice: ${live.drainReason || 'New sessions paused while existing trainees finish.'}`,
+      })
+    );
+  }
   if (inMaintenance) {
     contentItems.push(
       node('div', {
