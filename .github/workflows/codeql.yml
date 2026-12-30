@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ['actions', 'python', 'javascript-typescript']
+        language: ['actions', 'python', 'javascript-typescript', 'go']
 
     steps:
       - name: Checkout repository

@@ -231,7 +231,7 @@ def evaluate_component_change(
             "reason": f"Multi-minor Headscale jump (0.{cur_t[1]} -> 0.{tgt_t[1]}); automatic backup and rollback enabled.",
         }
 
-    # Tailscale, Caddy, Python
+    # Tailscale, Caddy, Python, Go
     if tgt_t[0] != cur_t[0]:
         return {
             "component": component,
@@ -311,6 +311,7 @@ def evaluate_upgrade_plan(
         ("Authentik", "AUTHENTIK_VERSION", "AUTHENTIK_DIGEST"),
         ("PostgreSQL", "POSTGRES_VERSION", "POSTGRES_DIGEST"),
         ("Python", "PYTHON_VERSION", "PYTHON_DIGEST"),
+        ("Go", "GOLANG_VERSION", "GOLANG_DIGEST"),
     ]
     components: list[dict[str, Any]] = []
     blockers: list[str] = []

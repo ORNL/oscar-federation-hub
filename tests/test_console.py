@@ -104,7 +104,7 @@ class CompatibilityGuardTests(unittest.TestCase):
 
     def test_versions_env_has_clean_versions_and_valid_separate_digests(self) -> None:
         kv = compatibility.parse_kv_file((REPO_ROOT / "versions.env").read_text(encoding="utf-8"))
-        for prefix in ("HEADSCALE", "TAILSCALE", "CADDY", "AUTHENTIK", "POSTGRES", "PYTHON"):
+        for prefix in ("HEADSCALE", "TAILSCALE", "CADDY", "AUTHENTIK", "POSTGRES", "PYTHON", "GOLANG"):
             ver = kv.get(f"{prefix}_VERSION", "")
             dig = kv.get(f"{prefix}_DIGEST", "")
             self.assertTrue(ver, f"Missing {prefix}_VERSION")
@@ -126,6 +126,23 @@ class CompatibilityGuardTests(unittest.TestCase):
         pg_comp = next(c for c in plan["components"] if c["envKey"] == "POSTGRES_VERSION")
         self.assertEqual(pg_comp["status"], "safe-patch")
         self.assertTrue(pg_comp["requiresBackup"])
+
+    def test_golang_digest_tracked_in_compatibility_plan(self) -> None:
+        cur = {
+            "GOLANG_VERSION": "1.27-alpine",
+            "GOLANG_DIGEST": "sha256:" + "a" * 64,
+        }
+        tgt = {
+            "GOLANG_VERSION": "1.27-alpine",
+            "GOLANG_DIGEST": "sha256:" + "b" * 64,
+        }
+        plan = compatibility.evaluate_upgrade_plan(cur, tgt)
+        self.assertFalse(plan["blocked"])
+        self.assertTrue(plan["hasVersionChanges"])
+        go_comp = next(c for c in plan["components"] if c["envKey"] == "GOLANG_VERSION")
+        self.assertEqual(go_comp["status"], "safe-patch")
+        self.assertEqual(go_comp["digestEnvKey"], "GOLANG_DIGEST")
+        self.assertFalse(go_comp["requiresBackup"])
 
 
 class HubConsoleServerSecurityTests(unittest.TestCase):
@@ -762,6 +779,7 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             "api",
             "www",
             "academy",
+            "academy-router",
             "north-sandbox",
             "oscar-hub-extra",
         ):
@@ -1025,9 +1043,13 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
             "request_header -X-Oscar-Academy-User",
             "request_header -X-Oscar-Academy-Groups",
             "request_header -X-Oscar-Tunnel-Secret",
+            "request_header -X-Hub-Academy-Router-Secret",
             "import oscar_reject_unsafe_paths",
             "import oscar_authentik_forward_auth",
             "flush_interval -1",
+            "header_up X-Authentik-Username {http.request.header.X-Authentik-Username}",
+            "header_up X-Authentik-Uid {http.request.header.X-Authentik-Uid}",
+            "header_up X-Authentik-Groups {http.request.header.X-Authentik-Groups}",
             "header_up X-Oscar-Academy-User {http.request.header.X-Authentik-Username}",
             "header_up X-Oscar-Academy-Groups {http.request.header.X-Authentik-Groups}",
             "header_down -Access-Control-Allow-Origin",
@@ -1229,7 +1251,147 @@ class HubConsoleServerSecurityTests(unittest.TestCase):
         app_js = (Path(__file__).resolve().parent.parent / "console" / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("academy-live-seats-badge", app_js)
         self.assertIn("academy-live-draining-badge", app_js)
+        self.assertIn("academy-pool-nodes-badge", app_js)
         self.assertNotIn(".innerHTML", app_js)
+
+    def test_multi_node_academy_pool_overview_l10_redaction_and_node_secrets(self) -> None:
+        (self.meta_dir / "academy.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "enabled": True,
+                    "slug": "academy",
+                    "displayName": "OSCAR Academy",
+                    "mode": "tunnel",
+                    "nodeName": "oscar-academy",
+                    "localUpstream": "",
+                    "hostname": "academy.hub.example.org",
+                    "url": "https://academy.hub.example.org/",
+                    "nodes": [
+                        {
+                            "id": "oscar-academy",
+                            "displayName": "Academy Node 1",
+                            "mode": "tunnel",
+                            "nodeName": "oscar-academy",
+                            "localUpstream": "",
+                            "secretFile": "academy.txt",
+                        },
+                        {
+                            "id": "oscar-academy-2",
+                            "displayName": "Academy Node 2",
+                            "mode": "tunnel",
+                            "nodeName": "oscar-academy-2",
+                            "localUpstream": "",
+                            "secretFile": "node-oscar-academy-2.txt",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.secrets_dir / "academy-secrets").mkdir(parents=True, exist_ok=True)
+        (self.secrets_dir / "academy-secrets" / "academy.txt").write_text("1" * 64 + "\n", encoding="utf-8")
+        (self.secrets_dir / "academy-secrets" / "node-oscar-academy-2.txt").write_text("2" * 64 + "\n", encoding="utf-8")
+        (self.console_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "wireguardNodes": [
+                        {"name": "oscar-academy", "online": True, "ipv4": "100.64.0.9"},
+                        {"name": "oscar-academy-2", "online": True, "ipv4": "100.64.0.10"},
+                    ],
+                    "academyLive": {
+                        "activeSessions": 3,
+                        "effectiveMaxSessions": 8,
+                        "configuredMaxSessions": 10,
+                        "waitingCount": 0,
+                        "draining": False,
+                        "drainReason": "",
+                        "orgSopConfigured": True,
+                        "version": "4.6.5",
+                        "totalNodes": 2,
+                        "healthyNodes": 2,
+                        "openNodes": 1,
+                        "drainingNodes": 1,
+                        "nodes": [
+                            {
+                                "id": "oscar-academy",
+                                "displayName": "Academy Node 1",
+                                "mode": "tunnel",
+                                "nodeName": "oscar-academy",
+                                "localUpstream": "",
+                                "reachable": True,
+                                "activeSessions": 2,
+                                "effectiveMaxSessions": 4,
+                                "configuredMaxSessions": 4,
+                                "waitingCount": 0,
+                                "draining": True,
+                                "drainReason": "Patching Node 1",
+                                "version": "4.6.5",
+                                "usernames": ["leak-check"],
+                            },
+                            {
+                                "id": "oscar-academy-2",
+                                "displayName": "Academy Node 2",
+                                "mode": "tunnel",
+                                "nodeName": "oscar-academy-2",
+                                "localUpstream": "",
+                                "reachable": True,
+                                "activeSessions": 1,
+                                "effectiveMaxSessions": 6,
+                                "configuredMaxSessions": 6,
+                                "waitingCount": 0,
+                                "draining": False,
+                                "drainReason": "",
+                                "version": "4.6.5",
+                            },
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Hub Admin sees full per-node breakdown (stripped of PII) and per-node secrets
+        c_adm, ov_adm, _ = self._req("GET", "/api/hub/overview")
+        self.assertEqual(c_adm, 200)
+        ac_adm = ov_adm["academy"]
+        self.assertTrue(ac_adm["pooled"])
+        self.assertTrue(ac_adm["online"])
+        self.assertEqual(len(ac_adm["nodes"]), 2)
+        self.assertEqual(ac_adm["nodes"][1]["wireguardIp"], "100.64.0.10")
+        self.assertEqual(ac_adm["live"]["totalNodes"], 2)
+        self.assertEqual(ac_adm["live"]["healthyNodes"], 2)
+        self.assertEqual(ac_adm["live"]["drainingNodes"], 1)
+        self.assertFalse(ac_adm["live"]["draining"])
+        self.assertEqual(len(ac_adm["live"]["nodes"]), 2)
+        self.assertNotIn("usernames", ac_adm["live"]["nodes"][0])
+
+        c_sec, sec_body, _ = self._req("POST", "/api/hub/admin/sso-secrets", body={})
+        self.assertEqual(c_sec, 200)
+        self.assertEqual(sec_body["academySecret"], "1" * 64)
+        self.assertEqual(
+            sec_body["academyNodeSecrets"],
+            {"oscar-academy": "1" * 64, "oscar-academy-2": "2" * 64},
+        )
+
+        # 2. L-10: Non-Hub-Admin receives ONLY aggregated zero-PII counts, ZERO per-node topology or IPs
+        op_hdrs = {"X-Authentik-Username": "op1", "X-Authentik-Groups": "oscar-operators"}
+        c_op, ov_op, _ = self._req("GET", "/api/hub/overview", headers=op_hdrs)
+        self.assertEqual(c_op, 200)
+        ac_op = ov_op["academy"]
+        self.assertTrue(ac_op["pooled"])
+        self.assertEqual(ac_op["nodeName"], "")
+        self.assertEqual(ac_op["wireguardIp"], "")
+        self.assertEqual(ac_op["localUpstream"], "")
+        self.assertNotIn("nodes", ac_op)
+        live_op = ac_op["live"]
+        self.assertEqual(live_op["activeSessions"], 3)
+        self.assertEqual(live_op["effectiveMaxSessions"], 8)
+        self.assertEqual(live_op["totalNodes"], 2)
+        self.assertEqual(live_op["healthyNodes"], 2)
+        self.assertEqual(live_op["drainingNodes"], 1)
+        self.assertFalse(live_op["draining"])
+        self.assertNotIn("nodes", live_op)
 
 
 if __name__ == "__main__":

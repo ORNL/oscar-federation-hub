@@ -38,6 +38,8 @@ console_jobs_dir="$console_data_dir/jobs"
 console_queue_dir="$console_data_dir/queue"
 console_meta_dir="$console_dir/meta"
 console_secrets_dir="$console_dir/secrets"
+academy_router_dir="$state_dir/academy-router"
+academy_router_staging_dir="$state_dir/.academy-router-staging"
 config_file="$state_dir/hub.env"
 compose_env_file="$state_dir/compose.env"
 systemd_dir="${OSCAR_HUB_SYSTEMD_DIR:-/etc/systemd/system}"
@@ -72,7 +74,7 @@ valid_dns_name() {
 is_core_reserved_slug() {
     local value=$1
     case $value in
-        hub-gateway|oscar-hub-gateway|auth|vpn|portal|console|api|www|admin|headscale|authentik|caddy|sandbox|status|healthz|metrics|*-sandbox|oscar-hub-*)
+        hub-gateway|oscar-hub-gateway|auth|vpn|portal|console|api|www|admin|headscale|authentik|caddy|sandbox|academy-router|status|healthz|metrics|*-sandbox|oscar-hub-*)
             return 0
             ;;
         *)
@@ -102,7 +104,7 @@ valid_academy_slug() {
 valid_academy_node_name() {
     local value=$1
     [[ $value =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
-        && [[ $value != "oscar-hub-gateway" && $value != "hub-gateway" ]]
+        && [[ $value != "oscar-hub-gateway" && $value != "hub-gateway" && $value != "academy-router" ]]
 }
 
 valid_local_upstream() {
@@ -131,6 +133,7 @@ blocked_hosts = {
     "hub-console",
     "hub-tailscale",
     "caddy",
+    "academy-router",
     "169.254.169.254",
     "metadata.google.internal",
 }
@@ -138,20 +141,20 @@ host_clean = host.lower().rstrip(".")
 if host_clean in blocked_hosts:
     sys.exit(1)
 
-if host_clean in ("localhost", "127.0.0.1", "[::1]") and port == 2019:
+if host_clean in ("localhost", "127.0.0.1", "[::1]") and port in (2019, 8095):
     sys.exit(1)
 
 if host.startswith("[") and host.endswith("]"):
     try:
         ip = ipaddress.IPv6Address(host[1:-1])
-        if ip.is_loopback and port == 2019:
+        if ip.is_loopback and port in (2019, 8095):
             sys.exit(1)
     except ValueError:
         sys.exit(1)
 else:
     try:
         ip = ipaddress.IPv4Address(host)
-        if str(ip) == "169.254.169.254" or (ip.is_loopback and port == 2019):
+        if str(ip) == "169.254.169.254" or (ip.is_loopback and port in (2019, 8095)):
             sys.exit(1)
     except ValueError:
         if not re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?', host) or ".." in host:
@@ -172,6 +175,29 @@ try:
             print(slug)
 except Exception:
     pass
+PY
+}
+
+get_academy_node_count() {
+    if [[ ! -f $academy_file || -L $academy_file ]]; then
+        printf '0'
+        return 0
+    fi
+    python3 - "$academy_file" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        d = json.load(fh)
+    if not isinstance(d, dict) or not d.get("enabled"):
+        print(0)
+        raise SystemExit(0)
+    nodes = d.get("nodes")
+    if isinstance(nodes, list) and len(nodes) > 0:
+        print(sum(1 for n in nodes if isinstance(n, dict)))
+    else:
+        print(1)
+except Exception:
+    print(0)
 PY
 }
 
@@ -239,6 +265,9 @@ required = [
     os.path.join(root, "compose.yaml"),
     os.path.join(root, "versions.env"),
     os.path.join(root, "console", "compatibility.py"),
+    os.path.join(root, "academy-router"),
+    os.path.join(root, "academy-router", "Dockerfile"),
+    os.path.join(root, "academy-router", "main.go"),
     os.path.join(root, "templates"),
     os.path.join(root, "blueprints"),
 ]
@@ -380,7 +409,7 @@ safe_extract_tar_archive() {
 import errno, os, pathlib, secrets, shutil, stat, sys, tarfile
 
 archive_path, dest_dir, mode = sys.argv[1:4]
-skip_roots = {"backups", "console"} if mode == "state" else set()
+skip_roots = {"backups", "console", "academy-router", ".academy-router-staging"} if mode == "state" else set()
 allowed_outer = {".", "state.tar.gz", "authentik.sql", "headscale-data.tar.gz"}
 
 root_fd = os.open(dest_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -500,9 +529,13 @@ load_versions() {
     PYTHON_VERSION=$(read_kv "$versions_file" PYTHON_VERSION)
     PYTHON_DIGEST=$(read_kv "$versions_file" PYTHON_DIGEST)
     [[ -n $PYTHON_VERSION ]] || PYTHON_VERSION="3.12-alpine"
+    GOLANG_VERSION=$(read_kv "$versions_file" GOLANG_VERSION)
+    GOLANG_DIGEST=$(read_kv "$versions_file" GOLANG_DIGEST)
+    [[ -n $GOLANG_VERSION ]] || GOLANG_VERSION="1.27-alpine"
     export HEADSCALE_VERSION HEADSCALE_DIGEST TAILSCALE_VERSION TAILSCALE_DIGEST \
         CADDY_VERSION CADDY_DIGEST AUTHENTIK_VERSION AUTHENTIK_DIGEST \
-        POSTGRES_VERSION POSTGRES_DIGEST PYTHON_VERSION PYTHON_DIGEST
+        POSTGRES_VERSION POSTGRES_DIGEST PYTHON_VERSION PYTHON_DIGEST \
+        GOLANG_VERSION GOLANG_DIGEST
 }
 
 postgres_image_ref() {
@@ -655,8 +688,188 @@ sync_console_runtime_files() {
     fi
 }
 
+# Atomically write stdin bytes into academy-router runtime directory via root-owned 0700 staging
+# using O_NOFOLLOW + O_DIRECTORY + fchmod + fchown + renameat (immune to symlink races).
+safe_atomic_write_router_file() {
+    local target_dir=$1 filename=$2 mode_octal=$3 owner_uid=$4 owner_gid=$5
+    mkdir -p "$academy_router_staging_dir" "$target_dir"
+    chmod 0700 "$academy_router_staging_dir"
+    if [[ $(id -u) -eq 0 ]]; then
+        chown -h 0:0 "$academy_router_staging_dir"
+    fi
+    python3 -c '
+import os, re, secrets, sys
+
+state_dir, stage_dir, target_dir, filename, mode_str, uid_str, gid_str = sys.argv[1:8]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", filename) or ".." in filename:
+    sys.exit(f"Unsafe target filename: {filename}")
+mode = int(mode_str, 8)
+uid = int(uid_str)
+gid = int(gid_str)
+data = sys.stdin.buffer.read()
+
+def open_dir_nofollow(base: str, rel_parts: list[str]) -> int:
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in rel_parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+rel_stage = os.path.relpath(stage_dir, state_dir)
+rel_target = os.path.relpath(target_dir, state_dir)
+if rel_stage.startswith("..") or rel_target.startswith(".."):
+    sys.exit("Target directory escapes state_dir")
+stage_parts = [] if rel_stage == "." else [p for p in rel_stage.split(os.sep) if p and p != "."]
+target_parts = [] if rel_target == "." else [p for p in rel_target.split(os.sep) if p and p != "."]
+
+stage_fd = open_dir_nofollow(state_dir, stage_parts)
+target_fd = -1
+tmp_name = f".stage-{os.getpid()}-{secrets.token_hex(8)}.tmp"
+fd = -1
+try:
+    st_stage = os.fstat(stage_fd)
+    if os.geteuid() == 0 and (st_stage.st_uid != 0 or (st_stage.st_mode & 0o077)):
+        sys.exit("Staging directory must be root-owned 0700")
+    target_fd = open_dir_nofollow(state_dir, target_parts)
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=stage_fd)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.fchmod(fd, mode)
+        if os.geteuid() == 0:
+            os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+        fd = -1
+    os.replace(tmp_name, filename, src_dir_fd=stage_fd, dst_dir_fd=target_fd)
+except Exception:
+    try:
+        os.unlink(tmp_name, dir_fd=stage_fd)
+    except OSError:
+        pass
+    raise
+finally:
+    if target_fd >= 0:
+        os.close(target_fd)
+    os.close(stage_fd)
+' "$state_dir" "$academy_router_staging_dir" "$target_dir" "$filename" "$mode_octal" "$owner_uid" "$owner_gid"
+}
+
+sync_academy_router_runtime_files() {
+    local node_count
+    node_count=$(get_academy_node_count)
+    if (( node_count < 2 )); then
+        if [[ -d $academy_router_dir && ! -L $academy_router_dir ]]; then
+            chmod 0750 "$academy_router_dir" 2>/dev/null || true
+            chmod 0750 "$academy_router_dir/secrets" 2>/dev/null || true
+            rm -rf -- "$academy_router_dir"
+        fi
+        if [[ -d $academy_router_staging_dir && ! -L $academy_router_staging_dir ]]; then
+            rm -rf -- "$academy_router_staging_dir"
+        fi
+        if [[ -d $caddy_site_secrets_dir && ! -L $caddy_site_secrets_dir ]]; then
+            rm -f -- "$caddy_site_secrets_dir"/*-router.caddy
+        fi
+        return 0
+    fi
+
+    local check_dir
+    for check_dir in "$academy_router_dir" "$academy_router_dir/secrets" "$academy_router_staging_dir"; do
+        [[ ! -L $check_dir ]] || fail "Refusing to operate on symlink directory: $check_dir"
+    done
+
+    mkdir -p "$secrets_dir" "$academy_secrets_dir" "$academy_router_dir/secrets" "$academy_router_staging_dir"
+    chmod 0700 "$secrets_dir" "$academy_secrets_dir" "$academy_router_staging_dir"
+    chmod 0750 "$academy_router_dir" "$academy_router_dir/secrets"
+
+    ensure_secret_file "$secrets_dir/academy-router-internal-secret.txt" 32 >/dev/null
+    ensure_secret_file "$secrets_dir/academy-router-cookie-key.txt" 32 >/dev/null
+
+    safe_atomic_write_router_file "$academy_router_dir" "internal-secret.txt" 0440 0 10004 <"$secrets_dir/academy-router-internal-secret.txt"
+    safe_atomic_write_router_file "$academy_router_dir" "cookie-key.txt" 0440 0 10004 <"$secrets_dir/academy-router-cookie-key.txt"
+
+    rm -f -- "$academy_router_dir/secrets"/*.txt
+    local n_id n_sec_name n_sec_path
+    while IFS=$'\t' read -r n_id n_sec_name; do
+        [[ -n $n_id && -n $n_sec_name ]] || continue
+        n_sec_path="$academy_secrets_dir/$n_sec_name"
+        ensure_secret_file "$n_sec_path" 32 >/dev/null
+        safe_atomic_write_router_file "$academy_router_dir/secrets" "$n_id.txt" 0440 0 10004 <"$n_sec_path"
+    done < <(python3 - "$academy_file" <<'PY'
+import json, re, sys
+node_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+sec_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.txt\Z")
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+slug = str(meta.get("slug") or "academy").strip().lower()
+raw_nodes = meta.get("nodes") if isinstance(meta.get("nodes"), list) and meta.get("nodes") else [{
+    "id": str(meta.get("nodeName") or slug).strip().lower() if str(meta.get("mode") or "tunnel").lower() == "tunnel" else slug,
+    "secretFile": f"{slug}.txt",
+}]
+for idx, n in enumerate(raw_nodes):
+    if not isinstance(n, dict):
+        continue
+    nid = str(n.get("id") or n.get("nodeName") or f"node-{idx+1}").strip().lower()
+    sec_name = str(n.get("secretFile") or (f"{slug}.txt" if idx == 0 else f"node-{nid}.txt")).strip()
+    if node_re.match(nid) and sec_re.match(sec_name) and ".." not in sec_name:
+        print(f"{nid}\t{sec_name}")
+PY
+)
+
+    python3 - "$academy_file" <<'PY' \
+        | safe_atomic_write_router_file "$academy_router_dir" "pool.json" 0440 0 10004
+import json, re, sys
+node_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+slug = str(meta.get("slug") or "academy").strip().lower()
+raw_nodes = meta.get("nodes") if isinstance(meta.get("nodes"), list) and meta.get("nodes") else [{
+    "id": str(meta.get("nodeName") or slug).strip().lower() if str(meta.get("mode") or "tunnel").lower() == "tunnel" else slug,
+    "displayName": str(meta.get("displayName") or "OSCAR Academy").strip(),
+    "mode": str(meta.get("mode") or "tunnel").strip().lower(),
+    "nodeName": str(meta.get("nodeName") or "oscar-academy").strip().lower(),
+    "localUpstream": str(meta.get("localUpstream") or "").strip(),
+}]
+out_nodes = []
+for idx, n in enumerate(raw_nodes):
+    if not isinstance(n, dict):
+        continue
+    mode = str(n.get("mode") or "tunnel").strip().lower()
+    if mode not in ("tunnel", "local-upstream"):
+        mode = "tunnel"
+    nid = str(n.get("id") or n.get("nodeName") or f"node-{idx+1}").strip().lower()
+    if not node_re.match(nid):
+        continue
+    out_nodes.append({
+        "id": nid,
+        "displayName": str(n.get("displayName") or nid).strip(),
+        "mode": mode,
+        "nodeName": str(n.get("nodeName") or nid).strip().lower() if mode == "tunnel" else "",
+        "localUpstream": str(n.get("localUpstream") or "").strip() if mode == "local-upstream" else "",
+        "secretFile": f"/run/academy-router/secrets/{nid}.txt",
+    })
+print(json.dumps({"version": 2, "slug": slug, "nodes": out_nodes}, indent=2))
+PY
+
+    if [[ $(id -u) -eq 0 ]]; then
+        chown -h 0:0 "$academy_router_staging_dir"
+        chown -h 0:10004 "$academy_router_dir" "$academy_router_dir/secrets"
+        chmod 0550 "$academy_router_dir" "$academy_router_dir/secrets"
+    else
+        chmod 0750 "$academy_router_dir" "$academy_router_dir/secrets"
+    fi
+}
+
 write_compose_env() {
-    local hub_domain pg_pass ak_secret ak_bootstrap ak_token console_secret admin_email bind_addr stun_bind
+    local hub_domain pg_pass ak_secret ak_bootstrap ak_token console_secret admin_email bind_addr stun_bind compose_profiles="" academy_nodes
     hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
     pg_pass=$(tr -d '\r\n' <"$secrets_dir/authentik-postgres-password.txt")
     ak_secret=$(tr -d '\r\n' <"$secrets_dir/authentik-secret-key.txt")
@@ -666,10 +879,15 @@ write_compose_env() {
     admin_email=$(read_kv "$config_file" ADMIN_EMAIL)
     bind_addr=$(read_kv "$config_file" CADDY_BIND_ADDRESS)
     stun_bind=$(read_kv "$config_file" HEADSCALE_STUN_BIND)
+    academy_nodes=$(get_academy_node_count)
+    if (( academy_nodes >= 2 )); then
+        compose_profiles="academy-pool"
+    fi
 
     cat >"$compose_env_file" <<EOF
 HUB_STATE_DIR=$state_dir
 HUB_DOMAIN=$hub_domain
+COMPOSE_PROFILES=$compose_profiles
 HEADSCALE_VERSION=$HEADSCALE_VERSION
 HEADSCALE_DIGEST=$HEADSCALE_DIGEST
 TAILSCALE_VERSION=$TAILSCALE_VERSION
@@ -682,6 +900,8 @@ POSTGRES_VERSION=$POSTGRES_VERSION
 POSTGRES_DIGEST=$POSTGRES_DIGEST
 PYTHON_VERSION=$PYTHON_VERSION
 PYTHON_DIGEST=$PYTHON_DIGEST
+GOLANG_VERSION=$GOLANG_VERSION
+GOLANG_DIGEST=$GOLANG_DIGEST
 HUB_HEADSCALE_URL=https://vpn.$hub_domain
 CADDY_BIND_ADDRESS=${bind_addr:-0.0.0.0}
 HEADSCALE_STUN_BIND=${stun_bind:-0.0.0.0}
@@ -1065,18 +1285,67 @@ render_academy_caddyfile() {
     mkdir -p "$caddy_sites_dir" "$caddy_site_secrets_dir" "$academy_secrets_dir"
     chmod 0700 "$caddy_site_secrets_dir" "$academy_secrets_dir"
 
-    local ac_slug
+    local ac_slug node_count
     ac_slug=$(get_configured_academy_slug)
     if [[ -z $ac_slug ]] || ! valid_academy_slug "$ac_slug"; then
         return 0
     fi
+    node_count=$(get_academy_node_count)
 
-    local ac_secret_file="$academy_secrets_dir/$ac_slug.txt"
-    ensure_secret_file "$ac_secret_file" 32 >/dev/null
+    local secret_header_line=""
+    if (( node_count >= 2 )); then
+        local router_secret_file="$secrets_dir/academy-router-internal-secret.txt"
+        ensure_secret_file "$router_secret_file" 32 >/dev/null
+        rm -f -- "$caddy_site_secrets_dir/$ac_slug.caddy"
+        python3 - "$router_secret_file" "$caddy_site_secrets_dir/$ac_slug-router.caddy" <<'PY'
+import os, sys
+sec_file, out_file = sys.argv[1:3]
+with open(sec_file, "r", encoding="utf-8") as fh:
+    secret = fh.read().strip()
+if not secret or '"' in secret or "\n" in secret or "\r" in secret:
+    sys.exit("Invalid academy-router internal secret")
+tmp = f"{out_file}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as of:
+        of.write(f'header_up X-Hub-Academy-Router-Secret "{secret}"\n')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out_file)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+        secret_header_line="			import /etc/caddy/site-secrets/$ac_slug-router.caddy"
+    else
+        rm -f -- "$caddy_site_secrets_dir/$ac_slug-router.caddy"
+        local node0_sec_name
+        node0_sec_name=$(python3 - "$academy_file" "$ac_slug" <<'PY'
+import json, re, sys
+sec_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.txt\Z")
+meta_path, slug = sys.argv[1:3]
+sec_name = f"{slug}.txt"
+try:
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    nodes = meta.get("nodes")
+    if isinstance(nodes, list) and nodes and isinstance(nodes[0], dict):
+        cand = str(nodes[0].get("secretFile") or "").strip()
+        if sec_re.match(cand) and ".." not in cand:
+            sec_name = cand
+except Exception:
+    pass
+print(sec_name)
+PY
+)
+        local ac_secret_file="$academy_secrets_dir/$node0_sec_name"
+        ensure_secret_file "$ac_secret_file" 32 >/dev/null
 
-    # Write per-academy secret snippet inside 0700 root-only caddy/site-secrets/
-    # without exposing raw secret in argv or 0644 caddy/sites/<slug>.caddy.
-    python3 - "$ac_secret_file" "$caddy_site_secrets_dir/$ac_slug.caddy" <<'PY'
+        # Write per-academy secret snippet inside 0700 root-only caddy/site-secrets/
+        # without exposing raw secret in argv or 0644 caddy/sites/<slug>.caddy.
+        python3 - "$ac_secret_file" "$caddy_site_secrets_dir/$ac_slug.caddy" <<'PY'
 import os, sys
 sec_file, out_file = sys.argv[1:3]
 with open(sec_file, "r", encoding="utf-8") as fh:
@@ -1097,8 +1366,8 @@ except Exception:
         pass
     raise
 PY
-
-    local secret_header_line="			import /etc/caddy/site-secrets/$ac_slug.caddy"
+        secret_header_line="			import /etc/caddy/site-secrets/$ac_slug.caddy"
+    fi
 
     python3 - \
         "$repo_root/templates/caddy-academy.caddy.tmpl" \
@@ -1120,9 +1389,15 @@ if not isinstance(meta, dict) or not meta.get("enabled"):
 
 slug = str(meta.get("slug") or "academy").strip().lower()
 display_name = str(meta.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy"
-mode = str(meta.get("mode") or "tunnel").strip().lower()
-node_name = str(meta.get("nodeName") or "oscar-academy").strip().lower()
-local_upstream = str(meta.get("localUpstream") or "").strip()
+raw_nodes = meta.get("nodes") if isinstance(meta.get("nodes"), list) and len(meta.get("nodes")) > 0 else [{
+    "mode": str(meta.get("mode") or "tunnel").strip().lower(),
+    "nodeName": str(meta.get("nodeName") or "oscar-academy").strip().lower(),
+    "localUpstream": str(meta.get("localUpstream") or "").strip(),
+}]
+nodes = [n for n in raw_nodes if isinstance(n, dict)]
+if not nodes:
+    sys.exit(0)
+
 maint_mode = bool(meta.get("maintenanceMode", False))
 maint_reason = str(meta.get("maintenanceReason") or "").strip() or "Down for scheduled maintenance / automated testing"
 raw_allow = meta.get("maintenanceAllowUsers") or []
@@ -1134,22 +1409,36 @@ allow_users = [
     if str(u).strip() and re.fullmatch(r"[A-Za-z0-9._-]+", str(u).strip())
 ]
 
-if mode == "local-upstream" and local_upstream:
-    upstream_url = f"http://{local_upstream}"
+if len(nodes) >= 2:
+    mode_label = f"academy-pool ({len(nodes)} nodes via academy-router)"
+    upstream_url = "http://academy-router:8095"
     transport_block = (
         "\t\t\ttransport http {\n"
         "\t\t\t\tdial_timeout 10s\n"
         "\t\t\t}"
     )
 else:
-    mode = "tunnel"
-    upstream_url = f"http://{node_name}.oscar.internal:18445"
-    transport_block = (
-        "\t\t\ttransport http {\n"
-        "\t\t\t\tnetwork_proxy url socks5://hub-tailscale:1055\n"
-        "\t\t\t\tdial_timeout 10s\n"
-        "\t\t\t}"
-    )
+    n0 = nodes[0]
+    mode = str(n0.get("mode") or meta.get("mode") or "tunnel").strip().lower()
+    node_name = str(n0.get("nodeName") or meta.get("nodeName") or "oscar-academy").strip().lower()
+    local_upstream = str(n0.get("localUpstream") or meta.get("localUpstream") or "").strip()
+    if mode == "local-upstream" and local_upstream:
+        mode_label = "local-upstream"
+        upstream_url = f"http://{local_upstream}"
+        transport_block = (
+            "\t\t\ttransport http {\n"
+            "\t\t\t\tdial_timeout 10s\n"
+            "\t\t\t}"
+        )
+    else:
+        mode_label = "tunnel"
+        upstream_url = f"http://{node_name}.oscar.internal:18445"
+        transport_block = (
+            "\t\t\ttransport http {\n"
+            "\t\t\t\tnetwork_proxy url socks5://hub-tailscale:1055\n"
+            "\t\t\t\tdial_timeout 10s\n"
+            "\t\t\t}"
+        )
 
 maint_matchers = ""
 maint_guard = ""
@@ -1265,7 +1554,7 @@ for line in lines:
     out_lines.append(
         line.replace("__ACADEMY_SLUG__", slug)
         .replace("__ACADEMY_DISPLAY_NAME__", display_name)
-        .replace("__ACADEMY_UPSTREAM_MODE__", mode)
+        .replace("__ACADEMY_UPSTREAM_MODE__", mode_label)
         .replace("__ACADEMY_UPSTREAM_URL__", upstream_url)
         .replace("__HUB_DOMAIN__", domain)
     )
@@ -1468,12 +1757,13 @@ publish_host_status() {
 
     python3 - "$agent_active" "$containers_raw" "$nodes_raw" "$live_pg" "$git_commit" "$git_branch" "$git_date" "$state_dir" "$backups_dir" "$academy_file" "$academy_secrets_dir" "$hub_ts_ip" <<'PY' \
         | safe_atomic_write_console_file "$console_data_dir" "status.json" 0640 0 10003
-import datetime as dt, json, os, pathlib, re, shutil, socket, struct, sys, urllib.parse
+import concurrent.futures, datetime as dt, json, os, pathlib, re, shutil, socket, struct, sys, urllib.parse
 
 agent_str, containers_raw, nodes_raw, live_pg, git_commit, git_branch, git_date, state_dir, backups_dir, academy_file_path, academy_secrets_dir_path, hub_ts_ip = sys.argv[1:13]
 backup_re = re.compile(r"^oscar-hub-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz(\.enc)?\Z")
 slug_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?\Z")
 node_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+sec_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.txt\Z")
 
 
 def _read_http_json_response(sock: socket.socket, max_bytes: int = 16384) -> dict | None:
@@ -1579,46 +1869,67 @@ def _sanitize_academy_live(raw: dict | None) -> dict | None:
     }
 
 
-def _fetch_academy_live() -> dict | None:
-    ac_path = pathlib.Path(academy_file_path)
-    if not ac_path.is_file() or ac_path.is_symlink():
-        return None
-    try:
-        meta = json.loads(ac_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(meta, dict) or not meta.get("enabled"):
-        return None
-    slug = str(meta.get("slug") or "academy").strip().lower()
-    if not slug_re.match(slug):
-        return None
-    sec_path = pathlib.Path(academy_secrets_dir_path) / f"{slug}.txt"
+def _parse_override_pool_urls() -> tuple[dict[str, str], str]:
+    per_node: dict[str, str] = {}
+    fallback = ""
+    raw_multi = os.environ.get("OSCAR_HUB_ACADEMY_POOL_URLS", "").strip()
+    if raw_multi:
+        for token in raw_multi.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            if "=" in tok and not tok.startswith("http://"):
+                nid, u = tok.split("=", 1)
+                nid = nid.strip().lower()
+                u = u.strip()
+                if node_re.match(nid) and u:
+                    per_node[nid] = u
+            elif not fallback:
+                fallback = tok
+    raw_single = os.environ.get("OSCAR_HUB_ACADEMY_POOL_URL", "").strip()
+    if raw_single and not fallback:
+        fallback = raw_single
+    return per_node, fallback
+
+
+def _poll_one_academy_node(node: dict, override_url: str) -> dict:
+    nid = node["id"]
+    base = {
+        "id": nid,
+        "displayName": node["displayName"],
+        "mode": node["mode"],
+        "nodeName": node["nodeName"],
+        "localUpstream": node["localUpstream"],
+        "reachable": False,
+    }
+    sec_name = node["secretFile"]
+    if not sec_re.match(sec_name) or ".." in sec_name:
+        return base
+    sec_path = pathlib.Path(academy_secrets_dir_path) / sec_name
     if not sec_path.is_file() or sec_path.is_symlink():
-        return None
+        return base
     try:
         secret = sec_path.read_text(encoding="utf-8").strip()
     except OSError:
-        return None
+        return base
     if not secret or any(c in secret for c in "\r\n"):
-        return None
+        return base
 
-    override_url = os.environ.get("OSCAR_HUB_ACADEMY_POOL_URL", "").strip()
-    mode = str(meta.get("mode") or "tunnel").strip().lower()
     sock: socket.socket | None = None
     try:
         if override_url:
             parsed = urllib.parse.urlparse(override_url)
             if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
-                return None
+                return base
             port = parsed.port or 80
             path = parsed.path or "/_academy/api/pool"
             host_hdr = f"{parsed.hostname}:{port}"
             sock = socket.create_connection((parsed.hostname, port), timeout=2.5)
             sock.settimeout(2.5)
-        elif mode == "local-upstream":
-            upstream = str(meta.get("localUpstream") or "").strip()
+        elif node["mode"] == "local-upstream":
+            upstream = node["localUpstream"]
             if ":" not in upstream:
-                return None
+                return base
             up_host, up_port_s = upstream.rsplit(":", 1)
             up_port = int(up_port_s)
             path = "/_academy/api/pool"
@@ -1627,10 +1938,10 @@ def _fetch_academy_live() -> dict | None:
             sock.settimeout(2.5)
         else:
             if not hub_ts_ip:
-                return None
-            node_name = str(meta.get("nodeName") or "oscar-academy").strip().lower()
+                return base
+            node_name = node["nodeName"]
             if not node_re.match(node_name):
-                return None
+                return base
             target_host = f"{node_name}.oscar.internal"
             target_port = 18445
             path = "/_academy/api/pool"
@@ -1645,15 +1956,131 @@ def _fetch_academy_live() -> dict | None:
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         sock.sendall(req)
-        return _sanitize_academy_live(_read_http_json_response(sock))
+        sanitized = _sanitize_academy_live(_read_http_json_response(sock))
+        if sanitized is None:
+            return base
+        out = dict(base)
+        out["reachable"] = True
+        out.update(sanitized)
+        return out
     except Exception:
-        return None
+        return base
     finally:
         if sock is not None:
             try:
                 sock.close()
             except Exception:
                 pass
+
+
+def _fetch_academy_live() -> dict | None:
+    ac_path = pathlib.Path(academy_file_path)
+    if not ac_path.is_file() or ac_path.is_symlink():
+        return None
+    try:
+        meta = json.loads(ac_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta, dict) or not meta.get("enabled"):
+        return None
+    slug = str(meta.get("slug") or "academy").strip().lower()
+    if not slug_re.match(slug):
+        return None
+
+    raw_nodes = meta.get("nodes") if isinstance(meta.get("nodes"), list) and len(meta.get("nodes")) > 0 else [{
+        "id": str(meta.get("nodeName") or slug).strip().lower() if str(meta.get("mode") or "tunnel").lower() == "tunnel" else slug,
+        "displayName": str(meta.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy",
+        "mode": str(meta.get("mode") or "tunnel").strip().lower(),
+        "nodeName": str(meta.get("nodeName") or "oscar-academy").strip().lower(),
+        "localUpstream": str(meta.get("localUpstream") or "").strip(),
+        "secretFile": f"{slug}.txt",
+    }]
+    cfg_nodes: list[dict] = []
+    for idx, n in enumerate(raw_nodes):
+        if not isinstance(n, dict):
+            continue
+        mode = str(n.get("mode") or "tunnel").strip().lower()
+        if mode not in ("tunnel", "local-upstream"):
+            mode = "tunnel"
+        nid = str(n.get("id") or n.get("nodeName") or (slug if idx == 0 else f"node-{idx+1}")).strip().lower()
+        if not node_re.match(nid):
+            continue
+        cfg_nodes.append({
+            "id": nid,
+            "displayName": str(n.get("displayName") or nid).strip(),
+            "mode": mode,
+            "nodeName": str(n.get("nodeName") or nid).strip().lower() if mode == "tunnel" else "",
+            "localUpstream": str(n.get("localUpstream") or "").strip() if mode == "local-upstream" else "",
+            "secretFile": str(n.get("secretFile") or (f"{slug}.txt" if idx == 0 else f"node-{nid}.txt")).strip(),
+        })
+    if not cfg_nodes:
+        return None
+
+    per_node_override, single_override = _parse_override_pool_urls()
+
+    def _override_for(n: dict) -> str:
+        if n["id"] in per_node_override:
+            return per_node_override[n["id"]]
+        if n["nodeName"] and n["nodeName"] in per_node_override:
+            return per_node_override[n["nodeName"]]
+        if len(cfg_nodes) == 1 and single_override:
+            return single_override
+        return ""
+
+    results: list[dict] = []
+    if len(cfg_nodes) == 1:
+        results.append(_poll_one_academy_node(cfg_nodes[0], _override_for(cfg_nodes[0])))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(cfg_nodes))) as pool:
+            futs = [pool.submit(_poll_one_academy_node, n, _override_for(n)) for n in cfg_nodes]
+            for fut in futs:
+                try:
+                    results.append(fut.result(timeout=4.0))
+                except Exception:
+                    pass
+
+    reachable = [r for r in results if r.get("reachable")]
+    if not reachable:
+        return None
+
+    open_list = [r for r in reachable if not r.get("draining")]
+    draining_list = [r for r in reachable if r.get("draining")]
+    healthy_nodes = len(reachable)
+    open_nodes = len(open_list)
+    draining_nodes = len(draining_list)
+    pool_draining = healthy_nodes > 0 and open_nodes == 0
+
+    active_total = sum(int(r.get("activeSessions", 0)) for r in reachable)
+    if open_nodes > 0:
+        eff_max_total = sum(int(r.get("effectiveMaxSessions", 0)) for r in open_list) + sum(
+            int(r.get("activeSessions", 0)) for r in draining_list
+        )
+    else:
+        eff_max_total = sum(int(r.get("effectiveMaxSessions", 0)) for r in draining_list)
+    eff_max_total = max(1, eff_max_total)
+    cfg_max_total = max(1, sum(int(r.get("configuredMaxSessions", 0)) for r in reachable))
+    waiting_total = sum(int(r.get("waitingCount", 0)) for r in reachable)
+    drain_reason = ""
+    if pool_draining:
+        drain_reason = next((str(r.get("drainReason") or "") for r in draining_list if r.get("drainReason")), "")
+    org_sop = any(bool(r.get("orgSopConfigured", False)) for r in reachable)
+    version = next((str(r.get("version") or "") for r in reachable if r.get("version")), "")
+
+    return {
+        "activeSessions": active_total,
+        "effectiveMaxSessions": eff_max_total,
+        "configuredMaxSessions": cfg_max_total,
+        "waitingCount": waiting_total,
+        "draining": pool_draining,
+        "drainReason": drain_reason,
+        "orgSopConfigured": org_sop,
+        "version": version,
+        "totalNodes": len(cfg_nodes),
+        "healthyNodes": healthy_nodes,
+        "openNodes": open_nodes,
+        "drainingNodes": draining_nodes,
+        "nodes": results,
+    }
 
 containers = []
 raw_c = containers_raw.strip()
@@ -1951,6 +2378,26 @@ Commands:
                    Options:
                      --json                          Emit machine-readable JSON status
 
+  academy-node-add Add an OSCAR Academy node to the multi-node load-aware sticky pool (activates academy-router)
+                   Options:
+                     --node-name <hostname>          Unique node ID / WireGuard MagicDNS name (required)
+                     --display-name "<Label>"        Human-readable node label (default: node name)
+                     --local-upstream <host:port>    Direct local/LAN upstream instead of WireGuard tunnel
+                     --expire-in <duration>          Tunnel enrollment key lifetime (default: 24h)
+                     --no-mint-key                   Add node without minting a WireGuard key
+                     --json                          Emit machine-readable JSON output
+                     --dry-run                       Render configs/secrets without invoking Docker/Headscale
+
+  academy-node-remove Remove an OSCAR Academy node from a multi-node pool (refuses to remove the last node)
+                   Options:
+                     <node-name>                     Node ID to remove (required)
+                     --yes                           Confirm non-interactively
+                     --dry-run                       Preview removal without invoking Docker/Headscale
+
+  academy-list     List all configured OSCAR Academy pool nodes, WireGuard peer status, and live seat metrics
+                   Options:
+                     --json                          Emit machine-readable JSON list
+
   maintenance      Toggle per-site or Academy Testing / Maintenance Mode (non-Hub-Admins see 503; Hub Admins bypass)
                    Usage:
                      maintenance on <slug> [--reason "..."] [--allow-users "u1,u2"] [--dry-run]
@@ -2217,6 +2664,16 @@ except Exception:
 ac_slug = str(academy_meta.get("slug") or "").lower()
 ac_node = str(academy_meta.get("nodeName") or "").lower()
 ac_exp = int(academy_meta.get("keyExpiresEpoch") or 0) if str(academy_meta.get("keyExpiresEpoch") or "").isdigit() else 0
+ac_nodes_by_id = {}
+raw_ac_nodes = academy_meta.get("nodes")
+if isinstance(raw_ac_nodes, list):
+    for item in raw_ac_nodes:
+        if isinstance(item, dict):
+            nid = str(item.get("id") or item.get("nodeName") or "").strip().lower()
+            nname = str(item.get("nodeName") or nid).strip().lower()
+            nexp = int(item.get("keyExpiresEpoch") or 0) if str(item.get("keyExpiresEpoch") or "").isdigit() else 0
+            if nid:
+                ac_nodes_by_id[nid] = (nname, nexp)
 
 now = time.time()
 for kfile in tokens_dir.glob("*.key"):
@@ -2228,6 +2685,17 @@ for kfile in tokens_dir.glob("*.key"):
         if ac_node and ac_node in online_names:
             should_remove = True
         elif ac_exp > 0 and now >= ac_exp:
+            should_remove = True
+    if not should_remove and slug.startswith("academy-node-"):
+        nid = slug[len("academy-node-"):]
+        if nid in ac_nodes_by_id:
+            nname, nexp = ac_nodes_by_id[nid]
+            if nname and nname in online_names:
+                should_remove = True
+            elif nexp > 0 and now >= nexp:
+                should_remove = True
+        else:
+            # Orphaned key for a removed Academy pool node
             should_remove = True
     if not should_remove:
         env_file = sites_dir / f"{slug}.env"
@@ -2613,6 +3081,7 @@ EOF
 
     # 3. Render Caddyfile, registered site routes, Hub Portal & unprivileged Control Center files
     write_compose_env
+    sync_academy_router_runtime_files
     render_all_site_caddyfiles
     render_portal_html
     sync_console_runtime_files
@@ -2988,6 +3457,7 @@ PY
         rm -f -- \
             "$caddy_sites_dir/$prev_slug.caddy" \
             "$caddy_site_secrets_dir/$prev_slug.caddy" \
+            "$caddy_site_secrets_dir/$prev_slug-router.caddy" \
             "$academy_secrets_dir/$prev_slug.txt" \
             "$tokens_dir/$prev_slug.key"
     fi
@@ -2995,7 +3465,29 @@ PY
         delete_headscale_academy_nodes_by_hostname "$prev_node"
     fi
 
-    local academy_secret_file="$academy_secrets_dir/$academy_slug.txt"
+    local academy_secret_name="$academy_slug.txt"
+    if [[ -f $academy_file && $prev_slug == "$academy_slug" ]]; then
+        academy_secret_name=$(python3 - "$academy_file" "$academy_slug" <<'PY'
+import json, re, sys
+sec_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.txt\Z")
+meta_path, slug = sys.argv[1:3]
+sec_name = f"{slug}.txt"
+try:
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        d = json.load(fh)
+    nodes = d.get("nodes")
+    if isinstance(nodes, list) and nodes and isinstance(nodes[0], dict):
+        cand = str(nodes[0].get("secretFile") or "").strip()
+        if sec_re.match(cand) and ".." not in cand:
+            sec_name = cand
+except Exception:
+    pass
+print(sec_name)
+PY
+)
+    fi
+
+    local academy_secret_file="$academy_secrets_dir/$academy_secret_name"
     if [[ $rotate_secret == true ]]; then
         rm -f -- "$academy_secret_file"
     fi
@@ -3009,6 +3501,7 @@ PY
     fi
 
     # Persist Academy metadata atomically (0600), preserving any existing maintenance fields
+    # and any additional multi-node pool members in nodes[1:] (v2 schema).
     python3 - \
         "$academy_file" \
         "$academy_slug" \
@@ -3017,13 +3510,14 @@ PY
         "$node_name" \
         "$local_upstream" \
         "$hub_domain" \
-        "$key_expires_epoch" <<'PY'
+        "$key_expires_epoch" \
+        "$academy_secret_name" <<'PY'
 import datetime as dt
 import json
 import os
 import sys
 
-meta_path, slug, display_name, mode, node_name, local_upstream, domain, exp_str = sys.argv[1:9]
+meta_path, slug, display_name, mode, node_name, local_upstream, domain, exp_str, sec_name = sys.argv[1:10]
 prev = {}
 if os.path.isfile(meta_path) and not os.path.islink(meta_path):
     try:
@@ -3038,7 +3532,30 @@ key_exp = int(exp_str) if exp_str.isdigit() else int(prev.get("keyExpiresEpoch")
 if mode != "tunnel":
     key_exp = 0
 
+node0_id = node_name if (mode == "tunnel" and node_name) else slug
+existing_nodes = prev.get("nodes") if isinstance(prev.get("nodes"), list) else []
+preserved_tail = [n for n in existing_nodes[1:] if isinstance(n, dict)]
+
+for other in preserved_tail:
+    oid = str(other.get("id") or "").strip().lower()
+    oname = str(other.get("nodeName") or "").strip().lower()
+    oup = str(other.get("localUpstream") or "").strip()
+    if oid == node0_id or (mode == "tunnel" and node_name and oname == node_name) or (mode == "local-upstream" and local_upstream and oup == local_upstream):
+        sys.exit(f"Primary node '{node0_id}' collides with existing pool node '{oid}'.")
+
+node0 = {
+    "id": node0_id,
+    "displayName": display_name,
+    "mode": mode,
+    "nodeName": node_name if mode == "tunnel" else "",
+    "localUpstream": local_upstream if mode == "local-upstream" else "",
+    "secretFile": sec_name,
+    "keyExpiresEpoch": key_exp,
+}
+nodes = [node0] + preserved_tail
+
 payload = {
+    "version": 2,
     "enabled": True,
     "slug": slug,
     "displayName": display_name,
@@ -3048,6 +3565,7 @@ payload = {
     "hostname": f"{slug}.{domain}",
     "url": f"https://{slug}.{domain}/",
     "keyExpiresEpoch": key_exp,
+    "nodes": nodes,
     "maintenanceMode": bool(prev.get("maintenanceMode", False)),
     "maintenanceReason": str(prev.get("maintenanceReason") or ""),
     "maintenanceAllowUsers": prev.get("maintenanceAllowUsers") if isinstance(prev.get("maintenanceAllowUsers"), list) else [],
@@ -3076,10 +3594,19 @@ PY
         chmod 0644 "$headscale_cfg_dir/acl.hujson"
     fi
 
+    write_compose_env
+    sync_academy_router_runtime_files
     render_authentik_blueprint
     render_all_site_caddyfiles
     render_portal_html
     sync_console_runtime_files
+    if [[ $dry_run != true ]] && (( $(get_academy_node_count) >= 2 )) && command -v docker >/dev/null 2>&1; then
+        if run_compose ps --status running --services 2>/dev/null | grep -Fxq academy-router; then
+            run_compose kill -s HUP academy-router >/dev/null 2>&1 || true
+        else
+            run_compose up --build --detach --wait academy-router >/dev/null
+        fi
+    fi
     if [[ $quiet == true ]]; then
         reload_caddy_if_running "$dry_run" >/dev/null
     else
@@ -3114,6 +3641,9 @@ PY
         return 0
     fi
 
+    local svc_suffix="$node_name"
+    [[ $svc_suffix == oscar-* ]] && svc_suffix="${svc_suffix#oscar-}"
+
     cat <<EOF
 
 ========================================================================
@@ -3134,11 +3664,11 @@ Single-Use Enrollment Key File (valid $expire_in, copy securely & delete after s
   $key_file
 
 1) Copy $key_file and $academy_secret_file securely to the Academy host, then run:
+   sudo bash oscar.sh academy init --mode hub --hub-secret-file /root/$academy_slug-secret.txt
    sudo bash oscar.sh academy enable-tunnel \\
      --domain $hub_domain \\
-     --node-name $node_name \\
-     --auth-key-file /root/$academy_slug.key \\
-     --academy-secret-file /root/$academy_slug-secret.txt
+     --service $svc_suffix \\
+     --auth-key-file /root/$academy_slug.key
    sudo shred -u /root/$academy_slug.key /root/$academy_slug-secret.txt
 
 2) Verify Academy route & tunnel health on the Hub:
@@ -3153,12 +3683,585 @@ EOF
 Local Upstream Target:    http://$local_upstream
 Academy Secret File:      $academy_secret_file (0600, 32-byte hex)
 ========================================================================
-Configure your co-located/LAN OSCAR Academy launcher to require the shared
-secret from $academy_secret_file via header X-Oscar-Academy-Secret and trust
-Hub-verified identity headers (X-Authentik-Username / X-Authentik-Groups).
+Configure your co-located/LAN OSCAR Academy host with:
+  sudo bash oscar.sh academy init --mode hub --hub-secret-file $academy_secret_file
+and trust Hub-verified identity headers (X-Authentik-Username / X-Authentik-Groups).
 ========================================================================
 EOF
     fi
+}
+
+cmd_academy_node_add() {
+    require_initialized
+    load_versions
+
+    local node_name="" display_name="" local_upstream="" expire_in="24h"
+    local dry_run="false" json_out="false" no_mint_key="false"
+    while (($# > 0)); do
+        case $1 in
+            --node-name) node_name=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]'); shift 2 ;;
+            --display-name) display_name=${2:-}; shift 2 ;;
+            --local-upstream) local_upstream=${2:-}; shift 2 ;;
+            --expire-in) expire_in=${2:-}; shift 2 ;;
+            --no-mint-key|--no-mint-token|--no-key) no_mint_key="true"; shift ;;
+            --json) json_out="true"; shift ;;
+            --dry-run) dry_run="true"; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "Unknown option for academy-node-add: $1" ;;
+        esac
+    done
+
+    [[ -f $academy_file && ! -L $academy_file ]] || fail "OSCAR Academy is not enabled yet. Run: sudo ./oscar-hub.sh add-academy first."
+    local ac_slug
+    ac_slug=$(get_configured_academy_slug)
+    [[ -n $ac_slug ]] || fail "OSCAR Academy is not enabled yet. Run: sudo ./oscar-hub.sh add-academy first."
+
+    [[ -n $node_name ]] || fail "--node-name <hostname> is required (e.g. ./oscar-hub.sh academy-node-add --node-name oscar-academy-2)."
+    valid_academy_node_name "$node_name" || fail "Invalid or reserved --node-name '$node_name' (use lowercase letters, digits, and hyphens; oscar-hub-gateway and academy-router are forbidden)."
+    valid_hs_expiration "$expire_in" || fail "Invalid --expire-in '$expire_in' (examples: 30m, 24h, 7d)."
+    [[ -n $display_name ]] || display_name="$node_name"
+    valid_display_name "$display_name" false || fail "Display name must be <= 100 chars without quotes, control characters, or newlines."
+
+    local mode="tunnel"
+    if [[ -n $local_upstream ]]; then
+        mode="local-upstream"
+        if ! valid_local_upstream "$local_upstream"; then
+            fail "Invalid or disallowed --local-upstream '$local_upstream' (expected <host:port>; Hub internal services and Caddy admin :2019 are forbidden)."
+        fi
+    else
+        local sf sslug
+        for sf in "$sites_dir"/*.env; do
+            [[ -f $sf && ! -L $sf ]] || continue
+            sslug=$(read_kv "$sf" SITE_SLUG)
+            if [[ -n $sslug && "oscar-$sslug" == "$node_name" ]]; then
+                fail "Academy --node-name '$node_name' collides with operational site '$sslug'."
+            fi
+        done
+    fi
+
+    local hub_domain
+    hub_domain=$(read_kv "$config_file" HUB_DOMAIN)
+    mkdir -p "$academy_secrets_dir" "$caddy_site_secrets_dir" "$caddy_sites_dir" "$tokens_dir"
+    chmod 0700 "$academy_secrets_dir" "$caddy_site_secrets_dir" "$tokens_dir"
+
+    local node_sec_name="node-$node_name.txt"
+    local node_sec_file="$academy_secrets_dir/$node_sec_name"
+    local key_expires_epoch=0
+    if [[ $mode == "tunnel" && $no_mint_key != true ]]; then
+        local exp_secs
+        exp_secs=$(hs_expiration_to_seconds "$expire_in")
+        key_expires_epoch=$(( $(date -u +%s) + exp_secs ))
+    fi
+
+    # Validate non-duplicate and append node atomically (normalizing v1 -> v2 if needed)
+    local total_nodes
+    total_nodes=$(python3 - \
+        "$academy_file" \
+        "$node_name" \
+        "$display_name" \
+        "$mode" \
+        "$local_upstream" \
+        "$node_sec_name" \
+        "$key_expires_epoch" <<'PY'
+import datetime as dt, json, os, sys
+
+meta_path, node_id, display_name, mode, local_upstream, sec_name, exp_str = sys.argv[1:8]
+with open(meta_path, "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+if not isinstance(meta, dict) or not meta.get("enabled"):
+    sys.exit("OSCAR Academy is not enabled.")
+
+slug = str(meta.get("slug") or "academy").strip().lower()
+raw_nodes = meta.get("nodes")
+if isinstance(raw_nodes, list) and len(raw_nodes) > 0:
+    nodes = [dict(n) for n in raw_nodes if isinstance(n, dict)]
+else:
+    m0 = str(meta.get("mode") or "tunnel").strip().lower()
+    if m0 not in ("tunnel", "local-upstream"):
+        m0 = "tunnel"
+    n0_name = str(meta.get("nodeName") or "oscar-academy").strip().lower() if m0 == "tunnel" else ""
+    n0_id = n0_name if n0_name else slug
+    nodes = [{
+        "id": n0_id,
+        "displayName": str(meta.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy",
+        "mode": m0,
+        "nodeName": n0_name,
+        "localUpstream": str(meta.get("localUpstream") or "").strip() if m0 == "local-upstream" else "",
+        "secretFile": f"{slug}.txt",
+        "keyExpiresEpoch": int(meta.get("keyExpiresEpoch") or 0),
+    }]
+
+for existing in nodes:
+    eid = str(existing.get("id") or "").strip().lower()
+    ename = str(existing.get("nodeName") or "").strip().lower()
+    eup = str(existing.get("localUpstream") or "").strip()
+    if eid == node_id:
+        sys.exit(f"Academy pool node '{node_id}' already exists.")
+    if mode == "tunnel" and ename == node_id:
+        sys.exit(f"Academy WireGuard node '{node_id}' is already registered in the pool.")
+    if mode == "local-upstream" and eup and eup == local_upstream:
+        sys.exit(f"Academy local upstream '{local_upstream}' is already registered in the pool.")
+
+new_node = {
+    "id": node_id,
+    "displayName": display_name,
+    "mode": mode,
+    "nodeName": node_id if mode == "tunnel" else "",
+    "localUpstream": local_upstream if mode == "local-upstream" else "",
+    "secretFile": sec_name,
+    "keyExpiresEpoch": int(exp_str) if exp_str.isdigit() else 0,
+}
+nodes.append(new_node)
+
+n0 = nodes[0]
+meta["version"] = 2
+meta["nodes"] = nodes
+meta["mode"] = n0["mode"]
+meta["nodeName"] = n0.get("nodeName", "")
+meta["localUpstream"] = n0.get("localUpstream", "")
+meta["updatedAt"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+tmp = f"{meta_path}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as of:
+        of.write(json.dumps(meta, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, meta_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+print(len(nodes))
+PY
+) || fail "Failed to add Academy pool node '$node_name'."
+
+    ensure_secret_file "$node_sec_file" 32 >/dev/null
+
+    if [[ ! -f "$headscale_cfg_dir/acl.hujson" ]] || ! grep -Fq '"tag:oscar-academy"' "$headscale_cfg_dir/acl.hujson" 2>/dev/null; then
+        cp "$repo_root/templates/headscale-acl.hujson.tmpl" "$headscale_cfg_dir/acl.hujson"
+        chmod 0644 "$headscale_cfg_dir/acl.hujson"
+    fi
+
+    write_compose_env
+    sync_academy_router_runtime_files
+    render_academy_caddyfile
+    render_portal_html
+    sync_console_runtime_files
+
+    local key_file="$tokens_dir/academy-node-$node_name.key"
+    if [[ $mode == "tunnel" && $no_mint_key != true ]]; then
+        if [[ $dry_run == true ]]; then
+            printf 'dry-run-headscale-academy-node-preauth-key-%s\n' "$node_name" >"$key_file"
+            chmod 0600 "$key_file"
+        else
+            local academy_uid academy_key
+            academy_uid=$(ensure_headscale_user_id oscar-academy)
+            run_compose exec -T headscale headscale policy set -f /etc/headscale/acl.hujson >/dev/null
+            delete_headscale_academy_nodes_by_hostname "$node_name"
+            academy_key=$(run_compose exec -T headscale headscale preauthkeys create \
+                -u "$academy_uid" --tags tag:oscar-academy -e "$expire_in" -o json \
+                | python3 -c "import json, sys; print(json.load(sys.stdin)['key'])")
+            printf '%s\n' "$academy_key" >"$key_file"
+            chmod 0600 "$key_file"
+        fi
+    else
+        key_file=""
+    fi
+
+    if [[ $dry_run != true ]] && command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+        if run_compose ps --status running --services 2>/dev/null | grep -Fxq academy-router; then
+            run_compose kill -s HUP academy-router >/dev/null 2>&1 || true
+        elif run_compose ps --status running --services 2>/dev/null | grep -Fxq caddy; then
+            run_compose up --build --detach --wait academy-router >&2
+        fi
+    fi
+
+    if [[ $json_out == true ]]; then
+        reload_caddy_if_running "$dry_run" >/dev/null
+    else
+        reload_caddy_if_running "$dry_run"
+    fi
+
+    if [[ $dry_run != true ]]; then
+        publish_host_status
+    fi
+
+    local svc_suffix="$node_name"
+    [[ $svc_suffix == oscar-* ]] && svc_suffix="${svc_suffix#oscar-}"
+
+    if [[ $json_out == true ]]; then
+        python3 - "$ac_slug" "$hub_domain" "$node_name" "$display_name" "$mode" "$local_upstream" "$node_sec_file" "$key_file" "$svc_suffix" "$total_nodes" <<'PY'
+import json, sys
+slug, dom, nid, dname, mode, lup, sec_file, key_file, suffix, total = sys.argv[1:11]
+print(json.dumps({
+    "added": True,
+    "slug": slug,
+    "url": f"https://{slug}.{dom}/",
+    "id": nid,
+    "displayName": dname,
+    "mode": mode,
+    "nodeName": nid if mode == "tunnel" else "",
+    "localUpstream": lup if mode == "local-upstream" else "",
+    "secretFile": sec_file,
+    "enrollmentKeyFile": key_file,
+    "serviceSuffix": suffix,
+    "totalNodes": int(total),
+    "pooled": int(total) >= 2,
+}, indent=2))
+PY
+        return 0
+    fi
+
+    cat <<EOF
+
+========================================================================
+Added OSCAR Academy Pool Node: $node_name ($display_name)
+Academy Portal:                https://$ac_slug.$hub_domain/
+Pool Size:                     $total_nodes node(s) (academy-router active)
+Upstream Mode:                 $mode
+Node Secret File:              $node_sec_file (0600, 32-byte hex)
+EOF
+    if [[ $mode == "tunnel" ]]; then
+        cat <<EOF
+WireGuard MagicDNS Peer:       $node_name.oscar.internal:18445
+Headscale ACL Tag:             tag:oscar-academy (strict hub-gateway -> :18445 only)
+========================================================================
+EOF
+        if [[ -n $key_file ]]; then
+            cat <<EOF
+Single-Use Enrollment Key File (valid $expire_in, copy securely & delete after setup):
+  $key_file
+
+1) Copy $node_sec_file and $key_file securely to the new Academy host, then run:
+   sudo bash oscar.sh academy init --mode hub --hub-secret-file /root/$node_sec_name
+   sudo bash oscar.sh academy enable-tunnel \\
+     --domain $hub_domain \\
+     --service $svc_suffix \\
+     --auth-key-file /root/academy-node-$node_name.key
+   sudo shred -u /root/academy-node-$node_name.key /root/$node_sec_name
+
+2) Verify pool health on the Hub:
+   sudo ./oscar-hub.sh academy-list
+========================================================================
+EOF
+        fi
+    else
+        cat <<EOF
+Local Upstream Target:         http://$local_upstream
+========================================================================
+Configure your co-located/LAN OSCAR Academy host with:
+  sudo bash oscar.sh academy init --mode hub --hub-secret-file $node_sec_file
+
+Verify pool health on the Hub:
+  sudo ./oscar-hub.sh academy-list
+========================================================================
+EOF
+    fi
+}
+
+cmd_academy_node_remove() {
+    require_initialized
+    load_versions
+
+    local target_node="" dry_run="false"
+    if (($# > 0)) && [[ $1 != --* ]]; then
+        target_node=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+        shift
+    fi
+    while (($# > 0)); do
+        case $1 in
+            --node-name) target_node=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]'); shift 2 ;;
+            --yes|-y) shift ;;
+            --dry-run) dry_run="true"; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "Unknown option for academy-node-remove: $1" ;;
+        esac
+    done
+
+    [[ -f $academy_file && ! -L $academy_file ]] || fail "OSCAR Academy is not enabled."
+    [[ -n $target_node ]] || fail "Node name is required (e.g. ./oscar-hub.sh academy-node-remove oscar-academy-2)."
+    valid_academy_node_name "$target_node" || fail "Invalid Academy node name '$target_node'."
+
+    local removed_info
+    removed_info=$(python3 - "$academy_file" "$target_node" <<'PY'
+import datetime as dt, json, os, sys
+
+meta_path, target = sys.argv[1:3]
+with open(meta_path, "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+if not isinstance(meta, dict) or not meta.get("enabled"):
+    sys.exit("OSCAR Academy is not enabled.")
+
+slug = str(meta.get("slug") or "academy").strip().lower()
+raw_nodes = meta.get("nodes")
+if isinstance(raw_nodes, list) and len(raw_nodes) > 0:
+    nodes = [dict(n) for n in raw_nodes if isinstance(n, dict)]
+else:
+    m0 = str(meta.get("mode") or "tunnel").strip().lower()
+    n0_name = str(meta.get("nodeName") or "oscar-academy").strip().lower() if m0 == "tunnel" else ""
+    nodes = [{
+        "id": n0_name if n0_name else slug,
+        "displayName": str(meta.get("displayName") or "OSCAR Academy").strip(),
+        "mode": m0,
+        "nodeName": n0_name,
+        "localUpstream": str(meta.get("localUpstream") or "").strip() if m0 == "local-upstream" else "",
+        "secretFile": f"{slug}.txt",
+        "keyExpiresEpoch": int(meta.get("keyExpiresEpoch") or 0),
+    }]
+
+idx_to_remove = -1
+for i, n in enumerate(nodes):
+    nid = str(n.get("id") or "").strip().lower()
+    nname = str(n.get("nodeName") or "").strip().lower()
+    if nid == target or (nname and nname == target):
+        idx_to_remove = i
+        break
+
+if idx_to_remove < 0:
+    sys.exit(f"Academy pool node '{target}' not found.")
+if len(nodes) <= 1:
+    sys.exit(f"Cannot remove the last remaining Academy node '{target}'. Run: sudo ./oscar-hub.sh remove-academy")
+
+removed = nodes.pop(idx_to_remove)
+n0 = nodes[0]
+meta["version"] = 2
+meta["nodes"] = nodes
+meta["mode"] = str(n0.get("mode") or "tunnel")
+meta["nodeName"] = str(n0.get("nodeName") or "")
+meta["localUpstream"] = str(n0.get("localUpstream") or "")
+meta["keyExpiresEpoch"] = int(n0.get("keyExpiresEpoch") or 0)
+meta["updatedAt"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+tmp = f"{meta_path}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as of:
+        of.write(json.dumps(meta, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, meta_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+
+print(str(removed.get("id") or target))
+print(str(removed.get("mode") or "tunnel"))
+print(str(removed.get("nodeName") or ""))
+print(str(removed.get("secretFile") or ""))
+print(str(len(nodes)))
+PY
+) || fail "Failed to remove Academy pool node '$target_node'."
+
+    local rem_id rem_mode rem_node rem_sec remaining_count
+    rem_id=$(printf '%s\n' "$removed_info" | sed -n '1p')
+    rem_mode=$(printf '%s\n' "$removed_info" | sed -n '2p')
+    rem_node=$(printf '%s\n' "$removed_info" | sed -n '3p')
+    rem_sec=$(printf '%s\n' "$removed_info" | sed -n '4p')
+    remaining_count=$(printf '%s\n' "$removed_info" | sed -n '5p')
+
+    if [[ $rem_mode == "tunnel" && -n $rem_node ]]; then
+        if [[ $dry_run == true ]]; then
+            info "[dry-run] Would delete Headscale Academy node $rem_node (tag:oscar-academy)."
+        else
+            delete_headscale_academy_nodes_by_hostname "$rem_node"
+        fi
+    fi
+
+    if [[ -n $rem_sec && $rem_sec != */* && $rem_sec != *..* ]]; then
+        rm -f -- "$academy_secrets_dir/$rem_sec"
+    fi
+    rm -f -- "$tokens_dir/academy-node-$rem_id.key"
+    local ac_slug_cur
+    ac_slug_cur=$(get_configured_academy_slug)
+    if [[ -n $ac_slug_cur && $rem_sec == "$ac_slug_cur.txt" ]]; then
+        rm -f -- "$tokens_dir/$ac_slug_cur.key"
+    fi
+
+    write_compose_env
+    sync_academy_router_runtime_files
+    render_academy_caddyfile
+    render_portal_html
+    sync_console_runtime_files
+    reload_caddy_if_running "$dry_run"
+
+    if [[ $dry_run != true ]] && command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+        if (( remaining_count < 2 )); then
+            run_compose --profile academy-pool stop academy-router >/dev/null 2>&1 || true
+            run_compose --profile academy-pool rm -f academy-router >/dev/null 2>&1 || true
+        elif run_compose ps --status running --services 2>/dev/null | grep -Fxq academy-router; then
+            run_compose kill -s HUP academy-router >/dev/null 2>&1 || true
+        fi
+        publish_host_status
+    fi
+
+    info "Removed OSCAR Academy pool node '$rem_id' ($remaining_count node(s) remaining)."
+}
+
+cmd_academy_list() {
+    require_initialized
+    load_versions
+
+    local json_out="false"
+    while (($# > 0)); do
+        case $1 in
+            --json) json_out="true"; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) fail "Unknown option for academy-list: $1" ;;
+        esac
+    done
+
+    local nodes_raw="[]"
+    if [[ -f $academy_file && ! -L $academy_file ]]; then
+        if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+            if run_compose ps --status running --services 2>/dev/null | grep -Fxq headscale; then
+                nodes_raw=$(run_compose exec -T headscale headscale nodes list -o json 2>/dev/null || printf '[]')
+            fi
+        fi
+    fi
+
+    python3 - "$academy_file" "$console_data_dir/status.json" "$nodes_raw" "$json_out" <<'PY'
+import datetime as dt, json, pathlib, sys
+
+meta_path, status_path, nodes_raw, json_flag = sys.argv[1:5]
+as_json = json_flag == "true"
+meta_p = pathlib.Path(meta_path)
+if not meta_p.is_file() or meta_p.is_symlink():
+    if as_json:
+        print(json.dumps({"enabled": False, "nodes": []}, indent=2))
+    else:
+        print("OSCAR Academy is disabled (no nodes configured).")
+    sys.exit(0)
+
+try:
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+except Exception:
+    meta = {}
+if not isinstance(meta, dict) or not meta.get("enabled"):
+    if as_json:
+        print(json.dumps({"enabled": False, "nodes": []}, indent=2))
+    else:
+        print("OSCAR Academy is disabled (no nodes configured).")
+    sys.exit(0)
+
+slug = str(meta.get("slug") or "academy").strip().lower()
+raw_nodes = meta.get("nodes")
+if isinstance(raw_nodes, list) and len(raw_nodes) > 0:
+    cfg_nodes = [n for n in raw_nodes if isinstance(n, dict)]
+else:
+    m0 = str(meta.get("mode") or "tunnel").strip().lower()
+    n0 = str(meta.get("nodeName") or "oscar-academy").strip().lower() if m0 == "tunnel" else ""
+    cfg_nodes = [{
+        "id": n0 if n0 else slug,
+        "displayName": str(meta.get("displayName") or "OSCAR Academy"),
+        "mode": m0,
+        "nodeName": n0,
+        "localUpstream": str(meta.get("localUpstream") or "") if m0 == "local-upstream" else "",
+        "secretFile": f"{slug}.txt",
+    }]
+
+wg_nodes = []
+try:
+    parsed_live = json.loads(nodes_raw.strip() or "[]")
+    if isinstance(parsed_live, list) and parsed_live:
+        wg_nodes = parsed_live
+except Exception:
+    pass
+
+live_by_id = {}
+st_p = pathlib.Path(status_path)
+if st_p.is_file() and not st_p.is_symlink():
+    try:
+        st_data = json.loads(st_p.read_text(encoding="utf-8"))
+        if not wg_nodes and isinstance(st_data.get("wireguardNodes"), list):
+            wg_nodes = st_data["wireguardNodes"]
+        ac_live = st_data.get("academyLive")
+        if isinstance(ac_live, dict) and isinstance(ac_live.get("nodes"), list):
+            for ln in ac_live["nodes"]:
+                if isinstance(ln, dict) and ln.get("id"):
+                    live_by_id[str(ln["id"]).lower()] = ln
+    except Exception:
+        pass
+
+wg_map = {}
+for n in wg_nodes:
+    if not isinstance(n, dict):
+        continue
+    for k in ("name", "given_name", "givenName"):
+        v = str(n.get(k) or "").strip().lower()
+        if v:
+            wg_map[v] = n
+
+items = []
+for n in cfg_nodes:
+    nid = str(n.get("id") or n.get("nodeName") or slug).strip().lower()
+    mode = str(n.get("mode") or "tunnel").strip().lower()
+    nname = str(n.get("nodeName") or nid).strip().lower() if mode == "tunnel" else ""
+    lup = str(n.get("localUpstream") or "").strip() if mode == "local-upstream" else ""
+    online = mode == "local-upstream"
+    wg_ip = ""
+    last_seen = ""
+    if mode == "tunnel" and nname in wg_map:
+        peer = wg_map[nname]
+        online = bool(peer.get("online", False))
+        ips = peer.get("ip_addresses") or peer.get("ipAddresses") or []
+        if isinstance(ips, list):
+            wg_ip = next((str(ip) for ip in ips if "." in str(ip)), "")
+        if not wg_ip:
+            wg_ip = str(peer.get("ipv4") or "")
+        ls = peer.get("last_seen") or peer.get("lastSeen") or ""
+        if isinstance(ls, dict) and "seconds" in ls:
+            ls = dt.datetime.fromtimestamp(int(ls["seconds"]), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        last_seen = str(ls)
+    ln = live_by_id.get(nid)
+    entry = {
+        "id": nid,
+        "displayName": str(n.get("displayName") or nid),
+        "mode": mode,
+        "nodeName": nname,
+        "localUpstream": lup,
+        "online": online,
+        "wireguardIp": wg_ip,
+        "lastSeen": last_seen,
+    }
+    if isinstance(ln, dict):
+        entry["reachable"] = bool(ln.get("reachable", False))
+        if ln.get("reachable"):
+            entry["activeSessions"] = int(ln.get("activeSessions", 0))
+            entry["effectiveMaxSessions"] = int(ln.get("effectiveMaxSessions", 0))
+            entry["waitingCount"] = int(ln.get("waitingCount", 0))
+            entry["draining"] = bool(ln.get("draining", False))
+            entry["version"] = str(ln.get("version") or "")
+    items.append(entry)
+
+if as_json:
+    print(json.dumps({
+        "enabled": True,
+        "slug": slug,
+        "url": str(meta.get("url") or ""),
+        "pooled": len(items) >= 2,
+        "nodes": items,
+    }, indent=2))
+else:
+    print(f"OSCAR Academy Pool ({len(items)} node(s) · {'academy-router' if len(items) >= 2 else 'direct'}) — {meta.get('url', '')}")
+    print(f"{'NODE ID':<22} {'MODE':<15} {'PEER / UPSTREAM':<34} {'WG':<9} {'LIVE POOL'}")
+    for it in items:
+        target = f"{it['nodeName']}.oscar.internal:18445" if it["mode"] == "tunnel" else f"http://{it['localUpstream']}"
+        wg_txt = "online" if it["online"] else "offline"
+        if it.get("reachable"):
+            pool_txt = f"{it['activeSessions']}/{it['effectiveMaxSessions']} seats"
+            if it.get("waitingCount"):
+                pool_txt += f" · {it['waitingCount']} waiting"
+            if it.get("draining"):
+                pool_txt += " · DRAINING"
+        else:
+            pool_txt = "—"
+        print(f"{it['id']:<22} {it['mode']:<15} {target:<34} {wg_txt:<9} {pool_txt}")
+PY
 }
 
 cmd_remove_academy() {
@@ -3180,25 +4283,53 @@ cmd_remove_academy() {
         fail "Invalid or reserved Academy slug '$req_slug'."
     fi
 
-    local stored_slug="" stored_node="" stored_mode=""
+    local stored_slug=""
+    local stored_nodes=()
+    local stored_secrets=()
+    local stored_ids=()
     if [[ -f $academy_file && ! -L $academy_file ]]; then
-        local stored_lines
-        stored_lines=$(python3 - "$academy_file" <<'PY'
+        local tag val
+        while IFS=$'\t' read -r tag val; do
+            case $tag in
+                SLUG) stored_slug=$val ;;
+                TUNNEL_NODE) [[ -n $val ]] && stored_nodes+=("$val") ;;
+                SECRET_FILE) [[ -n $val ]] && stored_secrets+=("$val") ;;
+                NODE_ID) [[ -n $val ]] && stored_ids+=("$val") ;;
+            esac
+        done < <(python3 - "$academy_file" <<'PY'
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
         d = json.load(fh)
-    if isinstance(d, dict):
-        print(str(d.get("slug") or "").strip().lower())
-        print(str(d.get("nodeName") or "").strip().lower())
-        print(str(d.get("mode") or "").strip().lower())
+    if not isinstance(d, dict):
+        raise SystemExit(0)
+    slug = str(d.get("slug") or "").strip().lower()
+    if slug:
+        print(f"SLUG\t{slug}")
+    raw_nodes = d.get("nodes")
+    if isinstance(raw_nodes, list) and len(raw_nodes) > 0:
+        for n in raw_nodes:
+            if not isinstance(n, dict):
+                continue
+            nid = str(n.get("id") or "").strip().lower()
+            if nid:
+                print(f"NODE_ID\t{nid}")
+            mode = str(n.get("mode") or "tunnel").strip().lower()
+            nname = str(n.get("nodeName") or "").strip().lower()
+            if mode == "tunnel" and nname:
+                print(f"TUNNEL_NODE\t{nname}")
+            sec = str(n.get("secretFile") or "").strip()
+            if sec:
+                print(f"SECRET_FILE\t{sec}")
+    else:
+        mode = str(d.get("mode") or "tunnel").strip().lower()
+        nname = str(d.get("nodeName") or "").strip().lower()
+        if mode == "tunnel" and nname:
+            print(f"TUNNEL_NODE\t{nname}")
 except Exception:
     pass
 PY
 )
-        stored_slug=$(printf '%s\n' "$stored_lines" | sed -n '1p')
-        stored_node=$(printf '%s\n' "$stored_lines" | sed -n '2p')
-        stored_mode=$(printf '%s\n' "$stored_lines" | sed -n '3p')
     fi
 
     if [[ -n $req_slug && -n $stored_slug && $req_slug != "$stored_slug" ]]; then
@@ -3206,23 +4337,43 @@ PY
     fi
 
     local target_slug="${req_slug:-${stored_slug:-academy}}"
-    if [[ $stored_mode == "tunnel" && -n $stored_node ]]; then
-        if [[ $dry_run == true ]]; then
-            if [[ $quiet != true ]]; then
-                info "[dry-run] Would delete Headscale Academy node $stored_node (tag:oscar-academy) and remove Caddy route."
+    if ((${#stored_nodes[@]} > 0)); then
+        local sn
+        for sn in "${stored_nodes[@]}"; do
+            if [[ $dry_run == true ]]; then
+                if [[ $quiet != true ]]; then
+                    info "[dry-run] Would delete Headscale Academy node $sn (tag:oscar-academy) and remove Caddy route."
+                fi
+            else
+                delete_headscale_academy_nodes_by_hostname "$sn"
             fi
-        else
-            delete_headscale_academy_nodes_by_hostname "$stored_node"
-        fi
+        done
     fi
 
     rm -f -- \
         "$academy_file" \
         "$caddy_sites_dir/$target_slug.caddy" \
         "$caddy_site_secrets_dir/$target_slug.caddy" \
+        "$caddy_site_secrets_dir/$target_slug-router.caddy" \
         "$academy_secrets_dir/$target_slug.txt" \
         "$tokens_dir/$target_slug.key"
+    if ((${#stored_secrets[@]} > 0)); then
+        local sf_item
+        for sf_item in "${stored_secrets[@]}"; do
+            if [[ $sf_item != */* && $sf_item != *..* ]]; then
+                rm -f -- "$academy_secrets_dir/$sf_item"
+            fi
+        done
+    fi
+    if ((${#stored_ids[@]} > 0)); then
+        local nid_item
+        for nid_item in "${stored_ids[@]}"; do
+            rm -f -- "$tokens_dir/academy-node-$nid_item.key"
+        done
+    fi
 
+    write_compose_env
+    sync_academy_router_runtime_files
     render_authentik_blueprint
     render_all_site_caddyfiles
     render_portal_html
@@ -3233,6 +4384,10 @@ PY
         reload_caddy_if_running "$dry_run"
     fi
     if [[ $dry_run != true ]]; then
+        if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
+            run_compose --profile academy-pool stop academy-router >/dev/null 2>&1 || true
+            run_compose --profile academy-pool rm -f academy-router >/dev/null 2>&1 || true
+        fi
         publish_host_status
     fi
     if [[ $quiet != true ]]; then
@@ -3295,57 +4450,93 @@ if not isinstance(meta, dict) or not meta.get("enabled"):
 
 slug = str(meta.get("slug") or "academy")
 display_name = str(meta.get("displayName") or "OSCAR Academy")
-mode = str(meta.get("mode") or "tunnel")
-node_name = str(meta.get("nodeName") or "oscar-academy") if mode == "tunnel" else ""
-local_upstream = str(meta.get("localUpstream") or "") if mode == "local-upstream" else ""
+raw_nodes = meta.get("nodes")
+if isinstance(raw_nodes, list) and len(raw_nodes) > 0:
+    cfg_nodes = [n for n in raw_nodes if isinstance(n, dict)]
+else:
+    m0 = str(meta.get("mode") or "tunnel")
+    n0 = str(meta.get("nodeName") or "oscar-academy") if m0 == "tunnel" else ""
+    cfg_nodes = [{
+        "id": n0 if n0 else slug,
+        "displayName": display_name,
+        "mode": m0,
+        "nodeName": n0,
+        "localUpstream": str(meta.get("localUpstream") or "") if m0 == "local-upstream" else "",
+    }]
+
+mode = str(cfg_nodes[0].get("mode") or meta.get("mode") or "tunnel")
+node_name = str(cfg_nodes[0].get("nodeName") or meta.get("nodeName") or "oscar-academy") if mode == "tunnel" else ""
+local_upstream = str(cfg_nodes[0].get("localUpstream") or meta.get("localUpstream") or "") if mode == "local-upstream" else ""
 url = str(meta.get("url") or "")
 maint_mode = bool(meta.get("maintenanceMode", False))
 maint_reason = str(meta.get("maintenanceReason") or "")
 
-peer_found = False
-peer_online = False
-peer_ip = ""
-peer_last_seen = ""
-
-if mode == "tunnel":
-    nodes = []
+wg_nodes = []
+try:
+    parsed_live = json.loads(nodes_raw.strip() or "[]")
+    if isinstance(parsed_live, list) and parsed_live:
+        wg_nodes = parsed_live
+except Exception:
+    wg_nodes = []
+st_p = pathlib.Path(status_path)
+st_data = {}
+if st_p.is_file() and not st_p.is_symlink():
     try:
-        parsed_live = json.loads(nodes_raw.strip() or "[]")
-        if isinstance(parsed_live, list) and parsed_live:
-            nodes = parsed_live
+        parsed_st = json.loads(st_p.read_text(encoding="utf-8"))
+        if isinstance(parsed_st, dict):
+            st_data = parsed_st
     except Exception:
-        nodes = []
-    if not nodes:
-        st_p = pathlib.Path(status_path)
-        if st_p.is_file() and not st_p.is_symlink():
-            try:
-                st_data = json.loads(st_p.read_text(encoding="utf-8"))
-                wg = st_data.get("wireguardNodes")
-                if isinstance(wg, list):
-                    nodes = wg
-            except Exception:
-                pass
-    target = node_name.lower()
-    for n in nodes:
+        pass
+if not wg_nodes and isinstance(st_data.get("wireguardNodes"), list):
+    wg_nodes = st_data["wireguardNodes"]
+
+def lookup_peer(target_name: str):
+    target = target_name.lower()
+    for n in wg_nodes:
         if not isinstance(n, dict):
             continue
         nm = str(n.get("name") or "").lower()
         gn = str(n.get("given_name") or n.get("givenName") or "").lower()
-        if nm == target or gn == target:
-            peer_found = True
-            peer_online = bool(n.get("online", False))
+        if target and (nm == target or gn == target):
+            ip = ""
             ips = n.get("ip_addresses") or n.get("ipAddresses") or []
             if isinstance(ips, list):
-                peer_ip = next((str(ip) for ip in ips if "." in str(ip)), "")
-            if not peer_ip:
-                peer_ip = str(n.get("ipv4") or "")
+                ip = next((str(i) for i in ips if "." in str(i)), "")
+            if not ip:
+                ip = str(n.get("ipv4") or "")
             ls = n.get("last_seen") or n.get("lastSeen") or ""
             if isinstance(ls, dict) and "seconds" in ls:
                 ls = dt.datetime.fromtimestamp(int(ls["seconds"]), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            peer_last_seen = str(ls)
-            break
-else:
-    peer_online = True
+            return True, bool(n.get("online", False)), ip, str(ls)
+    return False, False, "", ""
+
+resolved_nodes = []
+for n in cfg_nodes:
+    nm_mode = str(n.get("mode") or "tunnel")
+    nid = str(n.get("id") or n.get("nodeName") or slug)
+    nname = str(n.get("nodeName") or nid) if nm_mode == "tunnel" else ""
+    lup = str(n.get("localUpstream") or "") if nm_mode == "local-upstream" else ""
+    if nm_mode == "tunnel":
+        p_found, p_online, p_ip, p_ls = lookup_peer(nname)
+    else:
+        p_found, p_online, p_ip, p_ls = True, True, "", ""
+    resolved_nodes.append({
+        "id": nid,
+        "displayName": str(n.get("displayName") or nid),
+        "mode": nm_mode,
+        "nodeName": nname,
+        "localUpstream": lup,
+        "peerEnrolled": p_found if nm_mode == "tunnel" else None,
+        "online": p_online,
+        "wireguardIp": p_ip,
+        "lastSeen": p_ls,
+    })
+
+peer_found = bool(resolved_nodes[0]["peerEnrolled"]) if resolved_nodes[0]["mode"] == "tunnel" else False
+peer_online = any(r["online"] for r in resolved_nodes)
+peer_ip = resolved_nodes[0]["wireguardIp"]
+peer_last_seen = resolved_nodes[0]["lastSeen"]
+pooled = len(resolved_nodes) >= 2
 
 result = {
     "enabled": True,
@@ -3353,24 +4544,18 @@ result = {
     "displayName": display_name,
     "url": url,
     "mode": mode,
+    "pooled": pooled,
     "online": peer_online,
     "nodeName": node_name,
     "localUpstream": local_upstream,
     "peerEnrolled": peer_found if mode == "tunnel" else None,
     "wireguardIp": peer_ip,
     "lastSeen": peer_last_seen,
+    "nodes": resolved_nodes,
     "maintenanceMode": maint_mode,
     "maintenanceReason": maint_reason,
 }
-academy_live = None
-st_p = pathlib.Path(status_path)
-if st_p.is_file() and not st_p.is_symlink():
-    try:
-        st_data = json.loads(st_p.read_text(encoding="utf-8"))
-        if isinstance(st_data.get("academyLive"), dict):
-            academy_live = st_data["academyLive"]
-    except Exception:
-        pass
+academy_live = st_data.get("academyLive") if isinstance(st_data.get("academyLive"), dict) else None
 if academy_live is not None:
     result["live"] = academy_live
 
@@ -3381,17 +4566,26 @@ else:
     print(f"Display Name         : {display_name}")
     print(f"Academy URL          : {url}")
     print(f"Slug                 : {slug}")
-    print(f"Upstream Mode        : {mode}")
-    if mode == "tunnel":
-        print(f"WireGuard Peer       : {node_name}.oscar.internal:18445")
-        if peer_found:
-            state_txt = "online" if peer_online else "offline"
-            extra = f" ({peer_ip})" if peer_ip else ""
-            print(f"Peer Status          : {state_txt}{extra}")
-        else:
-            print("Peer Status          : offline (not enrolled yet)")
+    if pooled:
+        online_cnt = sum(1 for r in resolved_nodes if r["online"])
+        print(f"Routing Mode         : academy-pool ({len(resolved_nodes)} nodes via academy-router, {online_cnt} online)")
+        for r in resolved_nodes:
+            tgt = f"{r['nodeName']}.oscar.internal:18445" if r["mode"] == "tunnel" else f"http://{r['localUpstream']}"
+            st_lbl = "online" if r["online"] else "offline"
+            ip_extra = f" ({r['wireguardIp']})" if r["wireguardIp"] else ""
+            print(f"  - {r['id']:<18} [{r['mode']}] {tgt} -> {st_lbl}{ip_extra}")
     else:
-        print(f"Local Upstream       : http://{local_upstream}")
+        print(f"Upstream Mode        : {mode}")
+        if mode == "tunnel":
+            print(f"WireGuard Peer       : {node_name}.oscar.internal:18445")
+            if peer_found:
+                state_txt = "online" if peer_online else "offline"
+                extra = f" ({peer_ip})" if peer_ip else ""
+                print(f"Peer Status          : {state_txt}{extra}")
+            else:
+                print("Peer Status          : offline (not enrolled yet)")
+        else:
+            print(f"Local Upstream       : http://{local_upstream}")
     if academy_live is not None:
         act = academy_live.get("activeSessions", 0)
         eff = academy_live.get("effectiveMaxSessions", 0)
@@ -3400,6 +4594,8 @@ else:
         parts = [f"{act} / {eff} seats"]
         if wait:
             parts.append(f"{wait} waiting")
+        if pooled and academy_live.get("totalNodes"):
+            parts.append(f"{academy_live.get('healthyNodes', 0)}/{academy_live['totalNodes']} nodes")
         if academy_live.get("draining"):
             reason = academy_live.get("drainReason") or "draining"
             parts.append(f"DRAINING ({reason})")
@@ -3628,8 +4824,8 @@ cmd_status() {
     printf 'Hub Control UI    : https://%s/\n' "$hub_domain"
     printf 'Authentik Admin   : https://auth.%s/if/admin/\n' "$hub_domain"
     printf 'WireGuard Control : https://vpn.%s\n' "$hub_domain"
-    printf 'Pinned Versions   : Headscale %s | Tailscale %s | Caddy %s | Authentik %s | Postgres %s | Python %s\n' \
-        "$HEADSCALE_VERSION" "$TAILSCALE_VERSION" "$CADDY_VERSION" "$AUTHENTIK_VERSION" "$POSTGRES_VERSION" "$PYTHON_VERSION"
+    printf 'Pinned Versions   : Headscale %s | Tailscale %s | Caddy %s | Authentik %s | Postgres %s | Python %s | Go %s\n' \
+        "$HEADSCALE_VERSION" "$TAILSCALE_VERSION" "$CADDY_VERSION" "$AUTHENTIK_VERSION" "$POSTGRES_VERSION" "$PYTHON_VERSION" "$GOLANG_VERSION"
     printf 'Registered Sites  :\n'
     local found=false site_file slug
     for site_file in "$sites_dir"/*.env; do
@@ -3701,10 +4897,12 @@ cmd_backup() {
         fi
     fi
 
-    # Exclude container-writable ./console (regenerated cleanly on restore) and ./backups (C-8)
+    # Exclude container-writable ./console, ephemeral ./academy-router (regenerated cleanly on restore), and ./backups (C-8)
     tar -C "$state_dir" \
         --exclude='./backups' \
         --exclude='./console' \
+        --exclude='./academy-router' \
+        --exclude='./.academy-router-staging' \
         --exclude='./.hub-backup-*' \
         --exclude='./.hub-restore.*' \
         --exclude='./.pre-versions.*' \
@@ -3805,9 +5003,9 @@ cmd_restore() {
         cmd_backup
     fi
 
-    info "Stopping Hub Console, Caddy, Authentik, and Headscale services for consistent restore..."
+    info "Stopping Hub Console, Academy Router, Caddy, Authentik, and Headscale services for consistent restore..."
     if command -v docker >/dev/null 2>&1 && [[ -f $compose_env_file ]]; then
-        run_compose stop hub-console caddy authentik-worker authentik-server headscale hub-tailscale >/dev/null 2>&1 || true
+        run_compose --profile academy-pool stop academy-router hub-console caddy authentik-worker authentik-server headscale hub-tailscale >/dev/null 2>&1 || true
     fi
 
     info "Purging post-backup site definitions and route secrets before state extraction..."
@@ -3817,6 +5015,10 @@ cmd_restore() {
             find "$purge_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
         fi
     done
+    if [[ -d $academy_router_dir && ! -L $academy_router_dir ]]; then
+        chmod 0750 "$academy_router_dir" "$academy_router_dir/secrets" 2>/dev/null || true
+        rm -rf -- "$academy_router_dir"
+    fi
 
     info "Restoring Hub state directory (O_NOFOLLOW extraction; excluding container-writable console/data & backups)..."
     safe_extract_tar_archive "$extracted_dir/state.tar.gz" "$state_dir" state
@@ -3853,6 +5055,7 @@ cmd_restore() {
     load_versions
     render_authentik_blueprint
     write_compose_env
+    sync_academy_router_runtime_files
     render_all_site_caddyfiles
     render_portal_html
     sync_console_runtime_files
@@ -3980,12 +5183,13 @@ cmd_upgrade() {
 
     render_authentik_blueprint
     write_compose_env
+    sync_academy_router_runtime_files
     render_all_site_caddyfiles
     render_portal_html
     sync_console_runtime_files
 
     if [[ $dry_run == true ]]; then
-        info "[dry-run] Pre-flight checks passed. Would back up Hub state, pull pinned images (Headscale $HEADSCALE_VERSION, Tailscale $TAILSCALE_VERSION, Caddy $CADDY_VERSION, Authentik $AUTHENTIK_VERSION, Postgres $POSTGRES_VERSION, Python $PYTHON_VERSION), build hub-console, and rolling-recreate containers."
+        info "[dry-run] Pre-flight checks passed. Would back up Hub state, pull pinned images (Headscale $HEADSCALE_VERSION, Tailscale $TAILSCALE_VERSION, Caddy $CADDY_VERSION, Authentik $AUTHENTIK_VERSION, Postgres $POSTGRES_VERSION, Python $PYTHON_VERSION, Go $GOLANG_VERSION), build hub-console (and academy-router if pooled), and rolling-recreate containers."
         return 0
     fi
 
@@ -4005,6 +5209,10 @@ cmd_upgrade() {
     run_compose pull --ignore-buildable
     info "Building unprivileged Hub Control Center (hub-console)..."
     run_compose build hub-console
+    if (( $(get_academy_node_count) >= 2 )); then
+        info "Building unprivileged Academy pool router (academy-router)..."
+        run_compose build academy-router
+    fi
 
     info "Recreating Hub containers with healthchecks..."
     if ! run_compose up --detach --wait --remove-orphans; then
@@ -4336,6 +5544,9 @@ case $subcommand in
     add-academy) cmd_add_academy "$@" ;;
     remove-academy) cmd_remove_academy "$@" ;;
     academy-status) cmd_academy_status "$@" ;;
+    academy-node-add) cmd_academy_node_add "$@" ;;
+    academy-node-remove) cmd_academy_node_remove "$@" ;;
+    academy-list) cmd_academy_list "$@" ;;
     maintenance) cmd_maintenance "$@" ;;
     mobile-ingest) cmd_mobile_ingest "$@" ;;
     invite-user) cmd_invite_user "$@" ;;

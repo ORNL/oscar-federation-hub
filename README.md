@@ -122,15 +122,20 @@ sudo ./oscar-hub.sh add-academy --local-upstream 198.51.100.25:18445
 # Inspect Academy route, mode, and WireGuard peer online status
 sudo ./oscar-hub.sh academy-status
 
+# Scale horizontally to a multi-node load-aware sticky Academy pool (activates academy-router)
+sudo ./oscar-hub.sh academy-node-add --node-name oscar-academy-2 --display-name "Academy Node 2"
+sudo ./oscar-hub.sh academy-list
+sudo ./oscar-hub.sh academy-node-remove oscar-academy-2 --yes
+
 # Put Academy into Testing / Maintenance Mode (Hub Admins bypass)
 sudo ./oscar-hub.sh maintenance on academy --reason "Updating training curriculum"
 sudo ./oscar-hub.sh maintenance off academy
 
-# Cleanly remove Academy route, secret, metadata, and WireGuard peer
+# Cleanly remove Academy route, secret, metadata, and WireGuard peer(s)
 sudo ./oscar-hub.sh remove-academy
 ```
 
-When Academy is enabled, an **OSCAR Academy (Personal Isolated Sandbox)** launch card appears automatically on the Hub Control Center and landing portal; when unconfigured, it remains completely hidden. The `academy` slug is reserved so operational `add-site` registrations cannot collide with `academy.<hub-domain>`.
+When Academy is enabled, an **OSCAR Academy (Personal Isolated Sandbox)** launch card appears automatically on the Hub Control Center and landing portal; when unconfigured, it remains completely hidden. With a single Academy node, Caddy routes directly with zero extra containers. Adding a second node via `academy-node-add` automatically activates the unprivileged zero-dependency Go `academy-router` sidecar (`profiles: ["academy-pool"]`, `UID 10004`, `FROM scratch`) for load-aware placement across free seats, HMAC-signed user-bound sticky sessions, cookieless reconnect to existing sessions, and zero-downtime draining (active trainees stay pinned on a draining node while new trainees route to open nodes). Both `academy` and `academy-router` slugs are reserved so operational `add-site` registrations cannot collide with Academy routing.
 
 ### Opt-In OSCAR-MIKE Phone Detector Ingest (`mobile-ingest`)
 
@@ -191,9 +196,12 @@ sudo ./oscar-hub.sh upgrade --pull
 # Remove a decommissioned site (revokes WireGuard access & removes Caddy routes immediately)
 sudo ./oscar-hub.sh remove-site north-gate
 
-# Publish, inspect, or remove Multi-Tenant OSCAR Academy
+# Publish, scale, inspect, or remove Multi-Tenant OSCAR Academy
 sudo ./oscar-hub.sh add-academy
+sudo ./oscar-hub.sh academy-node-add --node-name oscar-academy-2 --display-name "Academy Node 2"
+sudo ./oscar-hub.sh academy-list
 sudo ./oscar-hub.sh academy-status
+sudo ./oscar-hub.sh academy-node-remove oscar-academy-2 --yes
 sudo ./oscar-hub.sh remove-academy
 ```
 

@@ -506,7 +506,7 @@ git_clone="$tmp_root/clone"
 git init --bare "$git_origin" >/dev/null 2>&1
 git clone "$git_origin" "$git_clone" >/dev/null 2>&1
 cp -a "$repo_root/oscar-hub.sh" "$repo_root/compose.yaml" "$repo_root/versions.env" \
-    "$repo_root/templates" "$repo_root/blueprints" "$repo_root/console" "$git_clone/"
+    "$repo_root/templates" "$repo_root/blueprints" "$repo_root/console" "$repo_root/academy-router" "$git_clone/"
 git -C "$git_clone" config user.email "test@example.org"
 git -C "$git_clone" config user.name "Test"
 git -C "$git_clone" add -A
@@ -531,7 +531,7 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-site north-
 }
 
 printf '7. Testing input validation & reserved-slug fail-closed behavior (H-17, M-13)...\n'
-for bad_slug in "../bad" "hub-gateway" "oscar-hub-gateway" "auth" "vpn" "portal" "console" "api" "www" "academy" "foo-sandbox"; do
+for bad_slug in "../bad" "hub-gateway" "oscar-hub-gateway" "auth" "vpn" "portal" "console" "api" "www" "academy" "academy-router" "foo-sandbox"; do
     if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-site "$bad_slug" --dry-run >/dev/null 2>&1; then
         printf 'FAIL: add-site should have rejected slug: %s\n' "$bad_slug" >&2
         exit 1
@@ -586,7 +586,9 @@ ac_out=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-acade
     --display-name "OSCAR Academy" \
     --node-name oscar-academy \
     --dry-run)
+grep -Fq -- "oscar.sh academy init --mode hub --hub-secret-file" <<<"$ac_out"
 grep -Fq -- "oscar.sh academy enable-tunnel" <<<"$ac_out"
+grep -Fq -- "--service academy" <<<"$ac_out"
 grep -Fq -- "https://academy.hub.example.org/" <<<"$ac_out"
 
 assert_file_mode "$state_a/academy.json" 600
@@ -632,13 +634,23 @@ assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Ac
 assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Academy-User"
 assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Academy-Groups"
 assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Oscar-Tunnel-Secret"
+assert_contains "$state_a/caddy/sites/academy.caddy" "request_header -X-Hub-Academy-Router-Secret"
 assert_contains "$state_a/caddy/sites/academy.caddy" "import oscar_reject_unsafe_paths"
 assert_contains "$state_a/caddy/sites/academy.caddy" "import oscar_authentik_forward_auth"
 assert_contains "$state_a/caddy/sites/academy.caddy" "flush_interval -1"
+assert_contains "$state_a/caddy/sites/academy.caddy" "header_up X-Authentik-Username {http.request.header.X-Authentik-Username}"
+assert_contains "$state_a/caddy/sites/academy.caddy" "header_up X-Authentik-Uid {http.request.header.X-Authentik-Uid}"
+assert_contains "$state_a/caddy/sites/academy.caddy" "header_up X-Authentik-Groups {http.request.header.X-Authentik-Groups}"
 assert_contains "$state_a/caddy/sites/academy.caddy" "reverse_proxy http://oscar-academy.oscar.internal:18445"
 assert_contains "$state_a/caddy/sites/academy.caddy" "network_proxy url socks5://hub-tailscale:1055"
 assert_contains "$state_a/caddy/sites/academy.caddy" "import /etc/caddy/site-secrets/academy.caddy"
 assert_not_contains "$state_a/caddy/sites/academy.caddy" "@federation_bearer"
+assert_contains "$state_a/compose.env" "COMPOSE_PROFILES="
+assert_not_contains "$state_a/compose.env" "COMPOSE_PROFILES=academy-pool"
+[[ ! -e "$state_a/academy-router" ]] || {
+    printf 'FAIL: single-node Academy must not activate state/academy-router\n' >&2
+    exit 1
+}
 
 # Portal HTML surfaces the Academy launch card when configured
 assert_contains "$state_a/portal/index.html" "OSCAR Academy (Personal Isolated Sandbox)"
@@ -687,7 +699,9 @@ for bad_up in \
     "headscale:8080" \
     "authentik-server:9000" \
     "hub-console:8090" \
+    "academy-router:8095" \
     "127.0.0.1:2019" \
+    "127.0.0.1:8095" \
     "localhost:2019" \
     "169.254.169.254:80" \
     "http://198.51.100.25:18445" \
@@ -885,6 +899,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), MockAcademyPool) as srv:
 PY
 
 # Verify hub-console remains isolated strictly on console_net (NEVER tunnel_net)
+# and academy-router attaches strictly to tunnel_net under profiles: [academy-pool] (NEVER console_net or caddy.depends_on)
 python3 - "$repo_root/compose.yaml" <<'PY'
 import pathlib, re, sys
 txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -893,14 +908,277 @@ assert m, "hub-console service block not found"
 block = m.group(1)
 assert "console_net" in block, "hub-console must attach to console_net"
 assert "tunnel_net" not in block, "hub-console must NEVER attach to tunnel_net"
+
+m_ar = re.search(r"(?ms)^  academy-router:\n(.*?)(?=^  [a-z0-9-]+:|\Z)", txt)
+assert m_ar, "academy-router service block not found"
+ar_block = m_ar.group(1)
+assert "academy-pool" in ar_block, "academy-router must use profiles: academy-pool"
+assert "tunnel_net" in ar_block, "academy-router must attach to tunnel_net"
+assert "console_net" not in ar_block, "academy-router must NEVER attach to console_net"
+assert 'user: "10004:10004"' in ar_block, "academy-router must run as UID/GID 10004"
+
+m_cad = re.search(r"(?ms)^  caddy:\n(.*?)(?=^volumes:|\Z)", txt)
+assert m_cad, "caddy service block not found"
+assert "academy-router" not in m_cad.group(1), "caddy must NEVER depends_on academy-router"
+PY
+
+printf '9b. Testing Multi-Node Load-Aware Sticky Academy Pool (v1->v2 normalization, academy-node-add/list/remove, partial/full drain, router secrets isolation)...\n'
+# Write a legacy v1 single-node academy.json (no nodes[]) and verify academy-node-add upgrades cleanly preserving academy.txt
+cat >"$state_a/academy.json" <<'EOF'
+{
+  "enabled": true,
+  "slug": "academy",
+  "displayName": "OSCAR Academy",
+  "mode": "tunnel",
+  "nodeName": "oscar-academy",
+  "localUpstream": "",
+  "hostname": "academy.hub.example.org",
+  "url": "https://academy.hub.example.org/",
+  "keyExpiresEpoch": 0,
+  "maintenanceMode": false,
+  "maintenanceReason": "",
+  "maintenanceAllowUsers": [],
+  "maintenanceUpdatedAt": ""
+}
+EOF
+chmod 0600 "$state_a/academy.json"
+v1_orig_secret=$(tr -d '\r\n' <"$state_a/secrets/academy-secrets/academy.txt")
+
+# Reject reserved and site-colliding node names
+for bad_node in "academy-router" "oscar-hub-gateway" "oscar-north-gate"; do
+    if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-node-add --node-name "$bad_node" --dry-run >/dev/null 2>&1; then
+        printf 'FAIL: academy-node-add must reject invalid/colliding node name: %s\n' "$bad_node" >&2
+        exit 1
+    fi
+done
+
+node2_out=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-node-add \
+    --node-name oscar-academy-2 \
+    --display-name "Academy Node 2" \
+    --dry-run)
+grep -Fq -- "oscar.sh academy init --mode hub --hub-secret-file" <<<"$node2_out"
+grep -Fq -- "oscar.sh academy enable-tunnel" <<<"$node2_out"
+grep -Fq -- "--service academy-2" <<<"$node2_out"
+
+# Duplicate node name must be rejected
+if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-node-add --node-name oscar-academy-2 --dry-run >/dev/null 2>&1; then
+    printf 'FAIL: duplicate academy-node-add must fail\n' >&2
+    exit 1
+fi
+
+# Verify v1 secret preserved, node 2 dedicated 32-byte secret created, and router runtime files populated safely
+[[ $(tr -d '\r\n' <"$state_a/secrets/academy-secrets/academy.txt") == "$v1_orig_secret" ]] || {
+    printf 'FAIL: v1->v2 normalization altered primary academy.txt secret\n' >&2
+    exit 1
+}
+assert_file_mode "$state_a/secrets/academy-secrets/node-oscar-academy-2.txt" 600
+assert_file_mode "$state_a/tokens/academy-node-oscar-academy-2.key" 600
+node2_secret=$(tr -d '\r\n' <"$state_a/secrets/academy-secrets/node-oscar-academy-2.txt")
+if [[ ! $node2_secret =~ ^[0-9a-f]{64}$ || $node2_secret == "$v1_orig_secret" ]]; then
+    printf 'FAIL: node 2 secret must be a unique 64-char hex string\n' >&2
+    exit 1
+fi
+if grep -Fq -- "$node2_secret" <<<"$node2_out"; then
+    printf 'FAIL: academy-node-add leaked raw node secret in stdout\n' >&2
+    exit 1
+fi
+
+# Verify COMPOSE_PROFILES=academy-pool and academy-router runtime files (never mirrored to console/secrets!)
+assert_contains "$state_a/compose.env" "COMPOSE_PROFILES=academy-pool"
+assert_file_mode "$state_a/academy-router/pool.json" 440
+assert_file_mode "$state_a/academy-router/internal-secret.txt" 440
+assert_file_mode "$state_a/academy-router/cookie-key.txt" 440
+assert_file_mode "$state_a/academy-router/secrets/oscar-academy.txt" 440
+assert_file_mode "$state_a/academy-router/secrets/oscar-academy-2.txt" 440
+cmp -s "$state_a/secrets/academy-secrets/academy.txt" "$state_a/academy-router/secrets/oscar-academy.txt"
+cmp -s "$state_a/secrets/academy-secrets/node-oscar-academy-2.txt" "$state_a/academy-router/secrets/oscar-academy-2.txt"
+for forbidden_console_sec in academy-router-internal-secret.txt academy-router-cookie-key.txt; do
+    [[ ! -e "$state_a/console/secrets/$forbidden_console_sec" ]] || {
+        printf 'FAIL: %s must NEVER be mirrored into console/secrets\n' "$forbidden_console_sec" >&2
+        exit 1
+    }
+done
+
+# Verify Caddy switched to academy-router:8095 with X-Hub-Academy-Router-Secret snippet and validates cleanly
+assert_contains "$state_a/caddy/sites/academy.caddy" "reverse_proxy http://academy-router:8095"
+assert_contains "$state_a/caddy/sites/academy.caddy" "import /etc/caddy/site-secrets/academy-router.caddy"
+assert_file_mode "$state_a/caddy/site-secrets/academy-router.caddy" 600
+assert_contains "$state_a/caddy/site-secrets/academy-router.caddy" 'header_up X-Hub-Academy-Router-Secret "'
+router_internal_secret=$(tr -d '\r\n' <"$state_a/secrets/academy-router-internal-secret.txt")
+assert_not_contains "$state_a/caddy/sites/academy.caddy" "$router_internal_secret"
+
+if command -v docker >/dev/null 2>&1; then
+    # Verify COMPOSE_PROFILES=academy-pool activates academy-router in compose config
+    docker compose --project-name oscar-hub-test \
+        --env-file "$state_a/compose.env" \
+        --file "$repo_root/compose.yaml" \
+        config --services | grep -Fxq academy-router
+    caddy_tag=$(awk -F= '$1 == "CADDY_VERSION" { print $2 }' "$repo_root/versions.env")
+    if docker image inspect "docker.io/library/caddy:${caddy_tag}" >/dev/null 2>&1; then
+        docker run --rm \
+            -e HUB_CONSOLE_INTERNAL_SECRET=test-console-secret-placeholder \
+            -v "$state_a/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$state_a/caddy/sites:/etc/caddy/sites:ro" \
+            -v "$state_a/caddy/site-secrets:/etc/caddy/site-secrets:ro" \
+            "docker.io/library/caddy:${caddy_tag}" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+    fi
+fi
+
+# Re-running add-academy on an existing multi-node pool MUST preserve nodes[1:] instead of clobbering
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" add-academy \
+    --display-name "OSCAR Academy Pooled" \
+    --no-mint-key --quiet --dry-run
+python3 - "$state_a/academy.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+ids = [n["id"] for n in d.get("nodes", [])]
+assert ids == ["oscar-academy", "oscar-academy-2"], f"add-academy clobbered pool nodes: {ids}"
+PY
+
+# Verify multi-node parallel publish_host_status aggregation (partial drain vs full drain) + academy-list
+python3 - "$repo_root/oscar-hub.sh" "$state_a" <<'PY'
+import http.server, json, os, pathlib, socketserver, subprocess, sys, threading
+
+hub_sh, state_dir = sys.argv[1:3]
+sec1 = (pathlib.Path(state_dir) / "secrets" / "academy-secrets" / "academy.txt").read_text(encoding="utf-8").strip()
+sec2 = (pathlib.Path(state_dir) / "secrets" / "academy-secrets" / "node-oscar-academy-2.txt").read_text(encoding="utf-8").strip()
+
+state1 = {"activeSessions": 2, "effectiveMaxSessions": 4, "configuredMaxSessions": 4, "waitingCount": 0, "draining": True, "drainReason": "Patching Node 1", "orgSopConfigured": True, "version": "4.6.5", "usernames": ["pii-1"]}
+state2 = {"activeSessions": 1, "effectiveMaxSessions": 6, "configuredMaxSessions": 6, "waitingCount": 0, "draining": False, "drainReason": "", "orgSopConfigured": False, "version": "4.6.5", "usernames": ["pii-2"]}
+
+def make_handler(expected_secret, payload_ref):
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/_academy/api/pool" or self.headers.get("X-Oscar-Academy-Secret") != expected_secret:
+                self.send_response(403)
+                self.end_headers()
+                return
+            body = json.dumps(payload_ref).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, fmt, *args):
+            pass
+    return H
+
+with socketserver.TCPServer(("127.0.0.1", 0), make_handler(sec1, state1)) as s1, \
+     socketserver.TCPServer(("127.0.0.1", 0), make_handler(sec2, state2)) as s2:
+    t1 = threading.Thread(target=s1.serve_forever, daemon=True)
+    t2 = threading.Thread(target=s2.serve_forever, daemon=True)
+    t1.start(); t2.start()
+    try:
+        env = dict(os.environ)
+        env["OSCAR_HUB_STATE_DIR"] = state_dir
+        env["OSCAR_HUB_ACADEMY_POOL_URLS"] = (
+            f"oscar-academy=http://127.0.0.1:{s1.server_address[1]}/_academy/api/pool,"
+            f"oscar-academy-2=http://127.0.0.1:{s2.server_address[1]}/_academy/api/pool"
+        )
+        # 1. Partial drain: Node 1 draining (2/4) + Node 2 open (1/6) -> active=3, effMax=6+2=8, pool draining=False!
+        subprocess.run(["bash", hub_sh, "agent-tick"], env=env, check=True, stdout=subprocess.DEVNULL)
+        st = json.loads((pathlib.Path(state_dir) / "console" / "data" / "status.json").read_text(encoding="utf-8"))
+        live = st["academyLive"]
+        assert live["activeSessions"] == 3, live
+        assert live["effectiveMaxSessions"] == 8, live
+        assert live["configuredMaxSessions"] == 10, live
+        assert live["draining"] is False, live
+        assert live["totalNodes"] == 2 and live["healthyNodes"] == 2 and live["openNodes"] == 1 and live["drainingNodes"] == 1, live
+        assert len(live["nodes"]) == 2
+        for ln in live["nodes"]:
+            assert "usernames" not in ln
+
+        list_json = json.loads(subprocess.check_output(["bash", hub_sh, "academy-list", "--json"], env=env, text=True))
+        assert list_json["pooled"] is True and len(list_json["nodes"]) == 2
+
+        # 2. Full drain: Node 2 also draining -> pool draining=True, effMax=4+6=10
+        state2["draining"] = True
+        state2["drainReason"] = "Patching Node 2"
+        subprocess.run(["bash", hub_sh, "agent-tick"], env=env, check=True, stdout=subprocess.DEVNULL)
+        st_full = json.loads((pathlib.Path(state_dir) / "console" / "data" / "status.json").read_text(encoding="utf-8"))
+        live_full = st_full["academyLive"]
+        assert live_full["draining"] is True, live_full
+        assert live_full["openNodes"] == 0 and live_full["drainingNodes"] == 2, live_full
+        assert live_full["effectiveMaxSessions"] == 10, live_full
+    finally:
+        s1.shutdown(); s2.shutdown()
+PY
+
+# Verify L-11 multi-node expired enrollment key pruning by agent-tick
+python3 - "$state_a/academy.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+for n in d.get("nodes", []):
+    if n.get("id") == "oscar-academy-2":
+        n["keyExpiresEpoch"] = 1000
+with open(p, "w", encoding="utf-8") as fh:
+    json.dump(d, fh, indent=2)
+PY
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" agent-tick >/dev/null 2>&1
+[[ ! -e "$state_a/tokens/academy-node-oscar-academy-2.key" ]] || {
+    printf 'FAIL: L-11 expired academy-node-oscar-academy-2.key was not pruned by agent-tick\n' >&2
+    exit 1
+}
+
+# Verify backup excludes ./academy-router and restore regenerates it cleanly
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" backup >/dev/null
+pool_backups=("$state_a/backups"/oscar-hub-backup-*.tar.gz.enc)
+pool_backup=${pool_backups[${#pool_backups[@]}-1]}
+pool_dec="$tmp_root/pool-dec-verify"
+mkdir -p "$pool_dec"
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+    -in "$pool_backup" -out "$pool_dec/bundle.tar.gz" -pass "file:$state_a/secrets/hub-backup-key.txt"
+tar -xzf "$pool_dec/bundle.tar.gz" -C "$pool_dec"
+if tar -tzf "$pool_dec/state.tar.gz" | grep -Eq '^\./(academy-router|\.academy-router-staging)(/|$)'; then
+    printf 'FAIL: backup state.tar.gz must exclude ./academy-router\n' >&2
+    exit 1
+fi
+OSCAR_HUB_STATE_DIR="$state_a" OSCAR_HUB_RESTORE_SKIP_DOCKER=1 \
+    bash "$repo_root/oscar-hub.sh" restore "$pool_backup" --no-safety-backup >/dev/null
+[[ -s "$state_a/academy-router/pool.json" ]] || {
+    printf 'FAIL: restore did not regenerate state/academy-router/pool.json\n' >&2
+    exit 1
+}
+
+# Remove node 2 -> drops cleanly back to single-node direct Caddy routing, clears COMPOSE_PROFILES & state/academy-router
+OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-node-remove oscar-academy-2 --yes --dry-run >/dev/null
+[[ ! -e "$state_a/academy-router" && ! -e "$state_a/secrets/academy-secrets/node-oscar-academy-2.txt" \
+    && ! -e "$state_a/caddy/site-secrets/academy-router.caddy" ]] || {
+    printf 'FAIL: academy-node-remove back to 1 node left residual router or node-2 files\n' >&2
+    exit 1
+}
+assert_not_contains "$state_a/compose.env" "COMPOSE_PROFILES=academy-pool"
+assert_contains "$state_a/caddy/sites/academy.caddy" "reverse_proxy http://oscar-academy.oscar.internal:18445"
+assert_contains "$state_a/caddy/sites/academy.caddy" "import /etc/caddy/site-secrets/academy.caddy"
+
+# Removing the last remaining node MUST fail and direct operator to remove-academy
+if OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-node-remove oscar-academy --yes --dry-run >/dev/null 2>&1; then
+    printf 'FAIL: academy-node-remove must refuse to remove the last remaining node\n' >&2
+    exit 1
+fi
+
+# Verify academy-node-add --json works cleanly (and produces valid JSON without raw secrets)
+node3_json=$(OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" academy-node-add \
+    --node-name oscar-academy-3 --local-upstream 198.51.100.26:18445 --json --dry-run)
+python3 - "$node3_json" "$state_a/secrets/academy-secrets/node-oscar-academy-3.txt" <<'PY'
+import json, pathlib, sys
+d = json.loads(sys.argv[1])
+sec = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+assert d["added"] is True and d["id"] == "oscar-academy-3" and d["pooled"] is True and d["totalNodes"] == 2, d
+assert sec not in sys.argv[1], "academy-node-add --json leaked raw secret"
 PY
 
 OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" remove-academy --dry-run >/dev/null
 [[ ! -e "$state_a/academy.json" \
     && ! -e "$state_a/console/meta/academy.json" \
+    && ! -e "$state_a/academy-router" \
     && ! -e "$state_a/caddy/sites/academy.caddy" \
     && ! -e "$state_a/caddy/site-secrets/academy.caddy" \
+    && ! -e "$state_a/caddy/site-secrets/academy-router.caddy" \
     && ! -e "$state_a/secrets/academy-secrets/academy.txt" \
+    && ! -e "$state_a/secrets/academy-secrets/node-oscar-academy-3.txt" \
     && ! -e "$state_a/console/secrets/academy-secrets/academy.txt" \
     && ! -e "$state_a/tokens/academy.key" ]] || {
     printf 'FAIL: remove-academy left residual metadata, caddy, secret, or key files\n' >&2
@@ -955,6 +1233,7 @@ OSCAR_HUB_STATE_DIR="$state_a" bash "$repo_root/oscar-hub.sh" mobile-ingest stat
 assert_contains "$state_a/compose.env" "HEADSCALE_DIGEST=sha256:"
 assert_contains "$state_a/compose.env" "POSTGRES_DIGEST=sha256:"
 assert_contains "$state_a/compose.env" "PYTHON_DIGEST=sha256:"
+assert_contains "$state_a/compose.env" "GOLANG_DIGEST=sha256:"
 assert_not_contains "$state_a/portal/index.html" "@sha256:"
 assert_contains "$repo_root/oscar-hub.sh" "chmod 0644 /etc/apt/sources.list.d/docker.list"
 

@@ -56,6 +56,7 @@ RESERVED_SLUGS = frozenset(
         "caddy",
         "sandbox",
         "academy",
+        "academy-router",
         "status",
         "healthz",
         "metrics",
@@ -266,6 +267,55 @@ class HubConfig:
     def oidc_client_secret(self) -> str:
         return read_text_safe(self.secrets_dir / "oidc-client-secret.txt")
 
+    @staticmethod
+    def _normalize_academy_nodes(data: dict[str, Any], slug: str, display: str) -> list[dict[str, Any]]:
+        """Normalize legacy v1 or v2 academy.json into a bounded list of node descriptors."""
+        raw_nodes = data.get("nodes")
+        if isinstance(raw_nodes, list) and len(raw_nodes) > 0:
+            source_nodes = [n for n in raw_nodes if isinstance(n, dict)]
+        else:
+            m0 = str(data.get("mode") or "tunnel").strip().lower()
+            if m0 not in ("tunnel", "local-upstream"):
+                m0 = "tunnel"
+            n0_name = str(data.get("nodeName") or "oscar-academy").strip().lower() if m0 == "tunnel" else ""
+            source_nodes = [
+                {
+                    "id": n0_name if n0_name else slug,
+                    "displayName": display,
+                    "mode": m0,
+                    "nodeName": n0_name,
+                    "localUpstream": str(data.get("localUpstream") or "").strip() if m0 == "local-upstream" else "",
+                    "secretFile": f"{slug}.txt",
+                }
+            ]
+
+        node_re = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+        sec_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.txt\Z")
+        normalized: list[dict[str, Any]] = []
+        for idx, n in enumerate(source_nodes):
+            mode = str(n.get("mode") or "tunnel").strip().lower()
+            if mode not in ("tunnel", "local-upstream"):
+                mode = "tunnel"
+            nid = str(n.get("id") or n.get("nodeName") or (slug if idx == 0 else f"node-{idx + 1}")).strip().lower()
+            if not node_re.match(nid):
+                continue
+            nname = str(n.get("nodeName") or nid).strip().lower() if mode == "tunnel" else ""
+            lup = str(n.get("localUpstream") or "").strip() if mode == "local-upstream" else ""
+            sec_cand = str(n.get("secretFile") or (f"{slug}.txt" if idx == 0 else f"node-{nid}.txt")).strip()
+            if not sec_re.match(sec_cand) or ".." in sec_cand:
+                sec_cand = f"{slug}.txt" if idx == 0 else f"node-{nid}.txt"
+            normalized.append(
+                {
+                    "id": nid,
+                    "displayName": str(n.get("displayName") or nid).strip() or nid,
+                    "mode": mode,
+                    "nodeName": nname,
+                    "localUpstream": lup,
+                    "secretFile": sec_cand,
+                }
+            )
+        return normalized
+
     def academy_status(self, *, include_internal_network: bool = True) -> dict[str, Any] | None:
         """Read configured Multi-Tenant OSCAR Academy metadata mirrored read-only by oscar-hub.sh."""
         if not self.academy_file.is_file() or self.academy_file.is_symlink():
@@ -279,11 +329,15 @@ class HubConfig:
 
         domain = self.hub_domain()
         display = str(data.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy"
-        mode = str(data.get("mode") or "tunnel").strip().lower()
-        if mode not in ("tunnel", "local-upstream"):
-            mode = "tunnel"
-        node_name = str(data.get("nodeName") or "oscar-academy").strip().lower() if mode == "tunnel" else ""
-        local_upstream = str(data.get("localUpstream") or "").strip() if mode == "local-upstream" else ""
+        cfg_nodes = self._normalize_academy_nodes(data, slug, display)
+        if not cfg_nodes:
+            return None
+
+        pooled = len(cfg_nodes) >= 2
+        primary = cfg_nodes[0]
+        mode = primary["mode"]
+        node_name = primary["nodeName"] if mode == "tunnel" else ""
+        local_upstream = primary["localUpstream"] if mode == "local-upstream" else ""
         maint_mode = bool(data.get("maintenanceMode", False))
         maint_reason = str(data.get("maintenanceReason") or "").strip()
         raw_allow = data.get("maintenanceAllowUsers") or []
@@ -295,26 +349,45 @@ class HubConfig:
             maint_allow = []
         maint_updated = str(data.get("maintenanceUpdatedAt") or "").strip()
 
-        online = True
-        wireguard_ip = ""
-        last_seen = ""
         host_st = self.host_status()
-        if mode == "tunnel":
-            online = False
-            wg_nodes = host_st.get("wireguardNodes", [])
-            if isinstance(wg_nodes, list):
-                for node in wg_nodes:
-                    if not isinstance(node, dict):
-                        continue
-                    names = {
-                        str(node.get("name") or "").strip().lower(),
-                        str(node.get("givenName") or "").strip().lower(),
-                    }
-                    if node_name and node_name in names:
-                        online = bool(node.get("online", False))
-                        wireguard_ip = str(node.get("ipv4") or "")
-                        last_seen = str(node.get("lastSeen") or "")
-                        break
+        wg_nodes = host_st.get("wireguardNodes", [])
+        wg_by_name: dict[str, dict[str, Any]] = {}
+        if isinstance(wg_nodes, list):
+            for node in wg_nodes:
+                if not isinstance(node, dict):
+                    continue
+                for k in ("name", "givenName"):
+                    nm = str(node.get(k) or "").strip().lower()
+                    if nm:
+                        wg_by_name[nm] = node
+
+        resolved_nodes: list[dict[str, Any]] = []
+        for cn in cfg_nodes:
+            if cn["mode"] == "tunnel":
+                peer = wg_by_name.get(cn["nodeName"], {})
+                n_online = bool(peer.get("online", False))
+                n_ip = str(peer.get("ipv4") or "")
+                n_last = str(peer.get("lastSeen") or "")
+            else:
+                n_online = True
+                n_ip = ""
+                n_last = ""
+            resolved_nodes.append(
+                {
+                    "id": cn["id"],
+                    "displayName": cn["displayName"],
+                    "mode": cn["mode"],
+                    "nodeName": cn["nodeName"],
+                    "localUpstream": cn["localUpstream"],
+                    "online": n_online,
+                    "wireguardIp": n_ip,
+                    "lastSeen": n_last,
+                }
+            )
+
+        online = any(n["online"] for n in resolved_nodes)
+        wireguard_ip = resolved_nodes[0]["wireguardIp"] if mode == "tunnel" else ""
+        last_seen = resolved_nodes[0]["lastSeen"] if mode == "tunnel" else ""
 
         live_payload: dict[str, Any] | None = None
         raw_live = host_st.get("academyLive")
@@ -343,6 +416,50 @@ class HubConfig:
                     "orgSopConfigured": bool(raw_live.get("orgSopConfigured", False)),
                     "version": ver,
                 }
+                # Aggregate pool counts are zero-PII and safe for all authenticated users.
+                for count_key in ("totalNodes", "healthyNodes", "openNodes", "drainingNodes"):
+                    raw_cnt = raw_live.get(count_key)
+                    if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
+                        live_payload[count_key] = raw_cnt
+                # L-10: Per-node breakdown is strictly Hub-Admin-only (never exposed to non-admins).
+                if include_internal_network and isinstance(raw_live.get("nodes"), list):
+                    sanitized_live_nodes: list[dict[str, Any]] = []
+                    for ln in raw_live["nodes"]:
+                        if not isinstance(ln, dict):
+                            continue
+                        nid = str(ln.get("id") or "").strip().lower()
+                        if not nid:
+                            continue
+                        entry: dict[str, Any] = {
+                            "id": nid,
+                            "displayName": "".join(
+                                ch for ch in str(ln.get("displayName") or nid) if ord(ch) >= 32 and ord(ch) != 127
+                            ).strip()[:100],
+                            "mode": "local-upstream" if str(ln.get("mode") or "") == "local-upstream" else "tunnel",
+                            "nodeName": str(ln.get("nodeName") or "").strip().lower(),
+                            "localUpstream": str(ln.get("localUpstream") or "").strip(),
+                            "reachable": bool(ln.get("reachable", False)),
+                        }
+                        if entry["reachable"]:
+                            try:
+                                entry["activeSessions"] = max(0, int(ln.get("activeSessions", 0)))
+                                entry["effectiveMaxSessions"] = max(1, int(ln.get("effectiveMaxSessions", 1)))
+                                entry["configuredMaxSessions"] = max(
+                                    1, int(ln.get("configuredMaxSessions", entry["effectiveMaxSessions"]))
+                                )
+                                entry["waitingCount"] = max(0, int(ln.get("waitingCount", 0)))
+                            except (TypeError, ValueError):
+                                entry["reachable"] = False
+                            entry["draining"] = bool(ln.get("draining", False))
+                            entry["drainReason"] = "".join(
+                                ch for ch in str(ln.get("drainReason") or "") if ord(ch) >= 32 and ord(ch) != 127
+                            ).strip()[:160]
+                            entry["version"] = "".join(
+                                ch for ch in str(ln.get("version") or "") if ord(ch) >= 32 and ord(ch) != 127
+                            ).strip()[:32]
+                        sanitized_live_nodes.append(entry)
+                    if sanitized_live_nodes:
+                        live_payload["nodes"] = sanitized_live_nodes
 
         result: dict[str, Any] = {
             "enabled": True,
@@ -351,6 +468,7 @@ class HubConfig:
             "hostname": f"{slug}.{domain}",
             "url": f"https://{slug}.{domain}/",
             "mode": mode,
+            "pooled": pooled,
             "online": online,
             "maintenanceMode": maint_mode,
             "maintenanceReason": maint_reason,
@@ -361,17 +479,16 @@ class HubConfig:
             "lastSeen": last_seen if (include_internal_network and mode == "tunnel") else "",
             "localUpstream": local_upstream if (include_internal_network and mode == "local-upstream") else "",
         }
+        if include_internal_network:
+            result["nodes"] = resolved_nodes
         if live_payload is not None:
             result["live"] = live_payload
         return result
 
-    def academy_secret(self) -> str:
-        """Read the per-academy shared secret mirrored read-only for Hub Admins."""
-        ac = self.academy_status(include_internal_network=True)
-        if not ac:
+    def _read_academy_secret_file(self, filename: str) -> str:
+        if not filename or "/" in filename or "\\" in filename or ".." in filename:
             return ""
-        slug = ac["slug"]
-        sec_path = self.secrets_dir / "academy-secrets" / f"{slug}.txt"
+        sec_path = self.secrets_dir / "academy-secrets" / filename
         if sec_path.is_symlink() or not sec_path.is_file():
             return ""
         try:
@@ -390,6 +507,35 @@ class HubConfig:
                 return ""
         except OSError:
             return ""
+
+    def academy_node_secrets(self) -> dict[str, str]:
+        """Read per-node OSCAR Academy shared secrets mirrored read-only for Hub Admins."""
+        if not self.academy_file.is_file() or self.academy_file.is_symlink():
+            return {}
+        data = read_json_safe(self.academy_file, default=None)
+        if not isinstance(data, dict) or not data.get("enabled"):
+            return {}
+        slug = str(data.get("slug") or "academy").strip().lower()
+        if not SLUG_RE.match(slug) or (slug != "academy" and is_reserved_slug(slug)):
+            return {}
+        display = str(data.get("displayName") or "OSCAR Academy").strip() or "OSCAR Academy"
+        cfg_nodes = self._normalize_academy_nodes(data, slug, display)
+        out: dict[str, str] = {}
+        for cn in cfg_nodes:
+            val = self._read_academy_secret_file(cn["secretFile"])
+            if val:
+                out[cn["id"]] = val
+        return out
+
+    def academy_secret(self) -> str:
+        """Read the primary per-academy shared secret mirrored read-only for Hub Admins."""
+        node_secrets = self.academy_node_secrets()
+        if node_secrets:
+            return next(iter(node_secrets.values()))
+        ac = self.academy_status(include_internal_network=True)
+        if not ac:
+            return ""
+        return self._read_academy_secret_file(f"{ac['slug']}.txt")
 
     def host_status(self) -> dict[str, Any]:
         data = read_json_safe(self.console_dir / "status.json", default={})
@@ -1650,6 +1796,9 @@ def make_handler(cfg: HubConfig) -> type[BaseHTTPRequestHandler]:
                     ac_secret = cfg.academy_secret()
                     if ac_secret:
                         sec_payload["academySecret"] = ac_secret
+                    ac_node_secrets = cfg.academy_node_secrets()
+                    if ac_node_secrets:
+                        sec_payload["academyNodeSecrets"] = ac_node_secrets
                     self._send_json(HTTPStatus.OK, sec_payload)
                     return
 
