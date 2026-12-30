@@ -20,6 +20,17 @@ jobs:
       - name: Run ShellCheck
         run: shellcheck oscar-hub.sh tests/test-oscar-hub.sh
 
+      - name: Setup Go for academy-router tests
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: academy-router/go.mod
+          cache: false
+
+      - name: Run academy-router Go unit tests (-race), vet, and Docker image build
+        run: |
+          (cd academy-router && go test -race -v -count=1 ./... && go vet ./...)
+          docker build -t oscar-hub-academy-router:ci ./academy-router
+
       - name: Run OSCAR Federation Hub contract tests
         run: bash tests/test-oscar-hub.sh
 

@@ -149,11 +149,11 @@ Unlike operational sites (`tag:oscar-site` on ports `443` and `18444`), a dedica
    This generates a dedicated 32-byte hex secret (`state/secrets/academy-secrets/academy.txt`, `0600`), mints a single-use Headscale enrollment key scoped strictly to `tag:oscar-academy` (`tag:oscar-hub-gateway -> tag:oscar-academy:18445` only), publishes `https://academy.hub.example.org/`, and displays the **OSCAR Academy (Personal Isolated Sandbox)** launch card in the Hub Control Center.
 2. Copy the single-use enrollment key and shared secret securely to the Academy host and enroll it:
    ```bash
+   sudo bash oscar.sh academy init --mode hub --hub-secret-file /root/academy-secret.txt
    sudo bash oscar.sh academy enable-tunnel \
      --domain hub.example.org \
-     --node-name oscar-academy \
-     --auth-key-file /root/academy.key \
-     --academy-secret-file /root/academy-secret.txt
+     --service academy \
+     --auth-key-file /root/academy.key
    sudo shred -u /root/academy.key /root/academy-secret.txt
    ```
 3. Verify connectivity from the Hub:
@@ -161,7 +161,38 @@ Unlike operational sites (`tag:oscar-site` on ports `443` and `18444`), a dedica
    sudo ./oscar-hub.sh academy-status
    ```
 
-> **Security Note:** Caddy strips any client-supplied `X-Authentik-*`, `X-Oscar-Academy-Secret`, `X-Oscar-Academy-User`, `X-Oscar-Academy-Groups`, and `X-Oscar-Tunnel-Secret` headers before running Authentik `forward_auth`, and then injects the Hub-verified identity headers alongside the per-academy `X-Oscar-Academy-Secret` over WireGuard (or `--local-upstream <host:port>` for co-located hosts).
+### 5.1 Scaling to a Multi-Node Load-Aware Academy Pool (`academy-node-add`)
+
+When training cohorts outgrow a single Academy host, add one or more additional OSCAR Academy nodes behind the same `https://academy.hub.example.org/` URL without reconfiguring Authentik or existing hosts:
+
+1. On the Hub server, register an additional Academy pool node (each node receives its own dedicated 32-byte `X-Oscar-Academy-Secret` and scoped `tag:oscar-academy` Headscale key):
+   ```bash
+   sudo ./oscar-hub.sh academy-node-add \
+     --node-name oscar-academy-2 \
+     --display-name "Academy Node 2"
+   ```
+   Or attach a co-located/LAN host with `--local-upstream 198.51.100.26:18445`.
+2. Copy the new node's secret (`state/secrets/academy-secrets/node-oscar-academy-2.txt`) and enrollment key (`state/tokens/academy-node-oscar-academy-2.key`) to the second Academy host and run:
+   ```bash
+   sudo bash oscar.sh academy init --mode hub --hub-secret-file /root/node-oscar-academy-2.txt
+   sudo bash oscar.sh academy enable-tunnel \
+     --domain hub.example.org \
+     --service academy-2 \
+     --auth-key-file /root/academy-node-oscar-academy-2.key
+   sudo shred -u /root/academy-node-oscar-academy-2.key /root/node-oscar-academy-2.txt
+   ```
+3. Inspect aggregated and per-node seat counts, WireGuard peer status, and drain state:
+   ```bash
+   sudo ./oscar-hub.sh academy-list
+   sudo ./oscar-hub.sh academy-status
+   ```
+4. To perform zero-downtime maintenance on a single pool node, place that node into drain mode (`oscar.sh academy drain`) — active trainees on that node remain pinned until they finish, while all new launches are routed to open pool nodes. To retire a node permanently from the pool:
+   ```bash
+   sudo ./oscar-hub.sh academy-node-remove oscar-academy-2 --yes
+   ```
+   When a pool shrinks back down to a single node, `oscar-hub.sh` automatically stops `academy-router`, clears `COMPOSE_PROFILES`, and returns Caddy to direct single-node routing.
+
+> **Security Note:** Caddy strips any client-supplied `X-Authentik-*`, `X-Oscar-Academy-Secret`, `X-Oscar-Academy-User`, `X-Oscar-Academy-Groups`, `X-Oscar-Tunnel-Secret`, and `X-Hub-Academy-Router-Secret` headers before running Authentik `forward_auth`. In multi-node mode, Caddy authenticates to `academy-router` (`UID 10004`, `tunnel_net` only) with `X-Hub-Academy-Router-Secret`, and `academy-router` strips both that secret and the `OSCAR_ACADEMY_NODE` sticky cookie before injecting the selected node's per-node `X-Oscar-Academy-Secret`.
 
 ![Authenticated OSCAR Federation Hub Portal showing connected sites and Practice Sandbox shortcuts](images/01-federation-hub-portal.png)
 

@@ -296,6 +296,46 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  academy-router:
+    build:
+      context: ./academy-router
+      args:
+        GOLANG_VERSION: "${GOLANG_VERSION:-1.27-alpine}"
+        GOLANG_DIGEST: "${GOLANG_DIGEST:-sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280}"
+    image: oscar-hub-academy-router:local
+    profiles:
+      - academy-pool
+    user: "10004:10004"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ACADEMY_ROUTER_LISTEN_ADDR: ":8095"
+      ACADEMY_ROUTER_CONFIG_FILE: "/run/academy-router/pool.json"
+      ACADEMY_ROUTER_INTERNAL_SECRET_FILE: "/run/academy-router/internal-secret.txt"
+      ACADEMY_ROUTER_COOKIE_KEY_FILE: "/run/academy-router/cookie-key.txt"
+      ACADEMY_ROUTER_SOCKS5_ADDR: "hub-tailscale:1055"
+    volumes:
+      - "${HUB_STATE_DIR:-./state}/academy-router:/run/academy-router:ro"
+    healthcheck:
+      test: ["CMD", "/academy-router", "-healthcheck"]
+      start_period: 10s
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    mem_limit: 128m
+    pids_limit: 128
+    networks:
+      - tunnel_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   caddy:
     image: docker.io/library/caddy:${CADDY_VERSION:-2.11.9-alpine}@${CADDY_DIGEST:-sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0}
     restart: unless-stopped

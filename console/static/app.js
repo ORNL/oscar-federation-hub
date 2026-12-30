@@ -284,11 +284,15 @@ function renderAcademy() {
     className: `badge ${inMaintenance ? 'badge-warn' : academy.online ? 'badge-ok' : 'badge-warn'}`,
     text: inMaintenance
       ? 'Down · Testing / Maintenance'
-      : academy.mode === 'local-upstream'
-        ? 'Online · Local Upstream'
-        : academy.online
-          ? `Online${academy.wireguardIp ? ` · ${academy.wireguardIp}` : ''}`
-          : 'Tunnel Offline',
+      : academy.pooled
+        ? academy.online
+          ? 'Online · Pool'
+          : 'Pool Offline'
+        : academy.mode === 'local-upstream'
+          ? 'Online · Local Upstream'
+          : academy.online
+            ? `Online${academy.wireguardIp ? ` · ${academy.wireguardIp}` : ''}`
+            : 'Tunnel Offline',
   });
 
   const badges = [statusBadge, node('span', { className: 'badge badge-info', text: 'Zero-Click SSO' })];
@@ -304,6 +308,28 @@ function renderAcademy() {
         className: `badge ${active >= effMax ? 'badge-warn' : 'badge-ok'}`,
         text: seatLabel,
         dataset: { testid: 'academy-live-seats-badge' },
+      })
+    );
+  }
+  const totalNodes = Number.isInteger(live?.totalNodes) ? live.totalNodes : 0;
+  if (!inMaintenance && totalNodes > 1) {
+    const healthyNodes = Number.isInteger(live.healthyNodes) ? live.healthyNodes : 0;
+    const drainingNodes = Number.isInteger(live.drainingNodes) ? live.drainingNodes : 0;
+    const poolLabel =
+      drainingNodes > 0
+        ? `${healthyNodes}/${totalNodes} nodes · ${drainingNodes} draining`
+        : `${healthyNodes}/${totalNodes} nodes`;
+    const poolTone =
+      healthyNodes < totalNodes || live.draining
+        ? 'badge-warn'
+        : drainingNodes > 0
+          ? 'badge-info'
+          : 'badge-ok';
+    badges.push(
+      node('span', {
+        className: `badge ${poolTone}`,
+        text: poolLabel,
+        dataset: { testid: 'academy-pool-nodes-badge' },
       })
     );
   }
@@ -1288,7 +1314,13 @@ function wireEvents() {
       for (const [slug, val] of Object.entries(perSite)) {
         entries.push([`Per-Site Tunnel Secret (${slug})`, val]);
       }
-      if (secrets.academySecret) {
+      const acNodeSecrets = secrets.academyNodeSecrets || {};
+      const acNodeEntries = Object.entries(acNodeSecrets);
+      if (acNodeEntries.length > 1) {
+        for (const [nodeId, val] of acNodeEntries) {
+          entries.push([`OSCAR Academy Node Secret (${nodeId})`, val]);
+        }
+      } else if (secrets.academySecret) {
         entries.push(['OSCAR Academy Shared Secret', secrets.academySecret]);
       }
       entries.push(['OIDC Client Secret', secrets.oidcClientSecret]);
